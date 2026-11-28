@@ -22,25 +22,26 @@ MODE = os.environ.get("MODE", "daily").lower()
 if MODE not in ("daily", "advance"):
     raise SystemExit(f"Invalid MODE={MODE}. Use 'daily' or 'advance'.")
 
-# YAML passes 210 for daily, 99999 for advance.
 CUTOFF_MINUTES = int(os.environ.get("CUTOFF_MINUTES", "210"))
 
-API_TIMEOUT            = 15
-HARD_TIMEOUT           = 20
-MAX_ATTEMPTS_PER_VENUE = 5      # hard cap per venue across ALL retries
-IDENTITY_ROTATE_EVERY  = 500    # periodic rotation only
-FAILURE_THRESHOLD      = 5      # consecutive failures -> cooldown
-COOLDOWN_SECONDS       = 90
-BASE_DELAY             = 1.2    # was 0.45
-MAX_DELAY              = 4.0    # was 1.75
-RETRY_BACKOFF_MAX      = 20.0
+API_TIMEOUT             = 10
+HARD_TIMEOUT            = 20
+MAX_ATTEMPTS_PER_VENUE  = 5      # initial + 4 retries per venue
+IDENTITY_ROTATE_EVERY   = 500    # safety net only
+FAILURE_THRESHOLD       = 5      # consecutive venue failures -> cooldown
+FAILURE_ROTATE_THRESHOLD = 3     # total attempt failures -> rotate identity
+COOLDOWN_SECONDS        = 50
+BASE_DELAY              = 1.2
+MAX_DELAY               = 3.0
+RETRY_BACKOFF_MAX       = 5.0
+ROTATE_PAUSE_MIN        = 1.0
+ROTATE_PAUSE_MAX        = 2.0
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 DATE_CODE = os.environ.get("DATE_CODE") or datetime.now(IST).strftime("%Y%m%d")
 BASE_DIR  = os.environ.get("BASE_DIR")  or os.path.join("daily", "data", DATE_CODE)
 
-# Target date — used by minutes_left() so advance runs get correct minsLeft
 try:
     TARGET_DATE = datetime.strptime(DATE_CODE, "%Y%m%d").replace(tzinfo=IST)
 except Exception:
@@ -57,8 +58,8 @@ VENUES_FILE   = f"venues{SHARD_ID}.json"
 
 # =====================================================
 # HEADER OPTIONS
-#   XFF / X-Real-IP are disabled — they don't change your
-#   real source IP and are a strong bot signal.
+#   XFF / X-Real-IP disabled — they don't change source IP,
+#   and loopback/reserved values are a strong bot signal.
 # =====================================================
 USE_XFF       = False
 USE_X_REAL_IP = False
@@ -106,12 +107,11 @@ def hard_timeout(seconds):
     return deco
 
 # =====================================================
-# IDENTITY (TLS impersonation; XFF off by default)
+# IDENTITY
 # =====================================================
 thread_local    = threading.local()
 request_counter = 0
 
-# Skip loopback / private / reserved / multicast ranges
 RESERVED_IP_BLOCKS = [
     (0,   0),   (10,  10),  (100, 64),
     (127, 127), (169, 169), (172, 16),
@@ -159,6 +159,23 @@ def rotate_identity(reason=""):
         del thread_local.identity
     log(f"🔄 Identity rotated ({reason})")
 
+
+# =====================================================
+# FAILURE COUNTER -> ROTATE
+#   Counts every attempt-level failure (initial + retries),
+#   across all venues. At threshold, rotate identity.
+# =====================================================
+_failure_count = 0
+
+def _note_failure():
+    global _failure_count
+    _failure_count += 1
+    if _failure_count >= FAILURE_ROTATE_THRESHOLD:
+        log(f"🔁 {_failure_count} failures accumulated – rotating identity")
+        rotate_identity("failure threshold")
+        _failure_count = 0
+        time.sleep(random.uniform(ROTATE_PAUSE_MIN, ROTATE_PAUSE_MAX))
+
 # =====================================================
 # FETCH API
 # =====================================================
@@ -189,31 +206,21 @@ def fetch_api_raw(venue_code):
     return r.json()
 
 
-# ---- Global per-venue attempt budget (cap ~5 per venue) ----
-_venue_attempts = {}
-
 def fetch_with_retry(venue_code):
-    attempts = _venue_attempts.get(venue_code, 0)
-    if attempts >= MAX_ATTEMPTS_PER_VENUE:
-        raise RuntimeError(f"Attempt budget exhausted ({attempts})")
-
-    _venue_attempts[venue_code] = attempts + 1
-    try:
-        return fetch_api_raw(venue_code)
-    except Exception:
-        if attempts + 1 >= MAX_ATTEMPTS_PER_VENUE:
-            raise
-        delay = min(
-            (2 ** (attempts + 1)) + random.uniform(0, 1),
-            RETRY_BACKOFF_MAX,
-        )
-        log(f"🔄 Retry {attempts + 1}/{MAX_ATTEMPTS_PER_VENUE} for "
-            f"{venue_code} in {delay:.1f}s")
-        time.sleep(delay)
-        return fetch_with_retry(venue_code)
+    for attempt in range(1, MAX_ATTEMPTS_PER_VENUE + 1):
+        try:
+            return fetch_api_raw(venue_code)
+        except Exception:
+            _note_failure()
+            if attempt >= MAX_ATTEMPTS_PER_VENUE:
+                raise
+            delay = min((2 ** attempt) + random.uniform(0, 1), RETRY_BACKOFF_MAX)
+            log(f"🔄 Retry {attempt}/{MAX_ATTEMPTS_PER_VENUE} for "
+                f"{venue_code} in {delay:.1f}s")
+            time.sleep(delay)
 
 # =====================================================
-# TIME HELPERS (CUTOFF)
+# TIME HELPERS
 # =====================================================
 def minutes_left(show_time_str):
     try:
@@ -290,15 +297,15 @@ def show_key(r):
 # =====================================================
 if __name__ == "__main__":
     log("🚀 BMS DAILY TRACKER STARTED (curl_cffi + Safari impersonation)")
-    log(f"   SHARD_ID         = {SHARD_ID}")
-    log(f"   MODE             = {MODE}")
-    log(f"   DATE_CODE        = {DATE_CODE}")
-    log(f"   BASE_DIR         = {BASE_DIR}")
-    log(f"   CUTOFF_MINUTES   = {CUTOFF_MINUTES}")
-    log(f"   VENUES_FILE      = {VENUES_FILE}")
-    log(f"   USE_XFF          = {USE_XFF}")
-    log(f"   IDENTITY_ROTATE  = every {IDENTITY_ROTATE_EVERY} requests")
-    log(f"   MAX_ATTEMPTS/ENV = {MAX_ATTEMPTS_PER_VENUE}")
+    log(f"   SHARD_ID                = {SHARD_ID}")
+    log(f"   MODE                    = {MODE}")
+    log(f"   DATE_CODE               = {DATE_CODE}")
+    log(f"   BASE_DIR                = {BASE_DIR}")
+    log(f"   CUTOFF_MINUTES          = {CUTOFF_MINUTES}")
+    log(f"   VENUES_FILE             = {VENUES_FILE}")
+    log(f"   USE_XFF                 = {USE_XFF}")
+    log(f"   MAX_ATTEMPTS/VENUE      = {MAX_ATTEMPTS_PER_VENUE}")
+    log(f"   FAILURE_ROTATE_THRESHOLD= {FAILURE_ROTATE_THRESHOLD}")
 
     with open(VENUES_FILE, "r", encoding="utf-8") as f:
         venues = json.load(f)
@@ -307,7 +314,6 @@ if __name__ == "__main__":
     failed        = []
     failure_count = 0
 
-    # ------ SINGLE PASS (retries handled inside fetch_with_retry) ------
     for i, vcode in enumerate(venues, 1):
         log(f"[{i}/{len(venues)}] {vcode}")
 
@@ -330,8 +336,8 @@ if __name__ == "__main__":
             failed.append(vcode)
             failure_count += 1
             if failure_count >= FAILURE_THRESHOLD:
-                log(f"⛔ {failure_count} consecutive failures – cooling down "
-                    f"{COOLDOWN_SECONDS}s")
+                log(f"⛔ {failure_count} consecutive venue failures – "
+                    f"cooling down {COOLDOWN_SECONDS}s")
                 time.sleep(COOLDOWN_SECONDS)
                 rotate_identity("after cooldown")
                 failure_count = 0
@@ -343,8 +349,6 @@ if __name__ == "__main__":
 
     # =====================================================
     # FINAL DETAILED
-    #   daily   → merge with old file (preserve past shows)
-    #   advance → fresh write only (no repo read, no merge)
     # =====================================================
     if MODE == "advance":
         detailed = fetched
@@ -382,7 +386,7 @@ if __name__ == "__main__":
             f"final={len(detailed)}")
 
     # =====================================================
-    # SUMMARY (REBUILT FROM DETAILED)
+    # SUMMARY
     # =====================================================
     summary = {}
     for r in detailed:
@@ -414,16 +418,16 @@ if __name__ == "__main__":
 
     final_summary = {
         movie: {
-            "shows":      m["shows"],
-            "gross":      round(m["gross"], 2),
-            "sold":       m["sold"],
-            "totalSeats": m["totalSeats"],
-            "venues":     len(m["venues"]),
-            "cities":     len(m["cities"]),
+            "shows":       m["shows"],
+            "gross":       round(m["gross"], 2),
+            "sold":        m["sold"],
+            "totalSeats":  m["totalSeats"],
+            "venues":      len(m["venues"]),
+            "cities":      len(m["cities"]),
             "fastfilling": m["fastfilling"],
             "housefull":   m["housefull"],
-            "occupancy":  round((m["sold"] / m["totalSeats"]) * 100, 2)
-                          if m["totalSeats"] else 0.0
+            "occupancy":   round((m["sold"] / m["totalSeats"]) * 100, 2)
+                           if m["totalSeats"] else 0.0
         }
         for movie, m in summary.items()
     }
