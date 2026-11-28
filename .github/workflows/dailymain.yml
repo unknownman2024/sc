@@ -2,8 +2,6 @@ name: BMS DailyBO 1to9 + Combine + Market Strip
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 * * * *"
 
 permissions:
   contents: write
