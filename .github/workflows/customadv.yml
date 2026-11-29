@@ -11,7 +11,7 @@ permissions:
 
 env:
   PRIVATE_REPO:  unknownman2024/assetz
-  TARGET_DATE:   "2026-11-20"      # ← change this and push
+  TARGET_DATE:   "2026-12-04"      # ← change this and push
   CUTOFF_MINUTES: "99999"
 
 jobs:
