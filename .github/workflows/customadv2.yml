@@ -35,7 +35,7 @@ jobs:
           script: |
             const runs = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner, repo: context.repo.repo,
-              workflow_id: "customadv.yml", status: "in_progress", per_page: 100
+              workflow_id: "customadv2.yml", status: "in_progress", per_page: 100
             });
             const otherRuns = runs.data.workflow_runs.filter(r => r.id !== context.runId);
             core.setOutput("should_run", otherRuns.length > 0 ? "false" : "true");
