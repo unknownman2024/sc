@@ -181,7 +181,7 @@ jobs:
           DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
           BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
           CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
-          MAX_SHARD_RESTARTS: "15"
+          MAX_SHARD_RESTARTS: "5"
         run: |
           set +e
           MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
