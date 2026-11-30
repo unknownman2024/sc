@@ -69,26 +69,28 @@ jobs:
           PYEOF
 
 # =====================================================
-# 1️⃣ SHARDS
+# 1️⃣ SHARDS — independent, self-respawning, no cross-wait
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
     needs: precheck
     if: needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         shard: [1,2,3,4,5,6,7,8,9]
 
     steps:
-      - name: 🧾 Checkout public code repo
+      - &co_public
+        name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: 🧾 Checkout private assetz repo (into output/)
+      - &co_private
+        name: 🧾 Checkout private assetz repo (into output/)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
@@ -96,12 +98,14 @@ jobs:
           path:       output
           fetch-depth: 0
 
-      - name: 🐍 Setup Python
+      - &setup_py
+        name: 🐍 Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 🔓 Decrypt Python files
+      - &decrypt
+        name: 🔓 Decrypt Python files
         env:
           CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
         run: |
@@ -154,25 +158,69 @@ jobs:
           print(f"✅ Decrypted {count} Python file(s)")
           PYEOF
 
-      - name: 📦 Install deps (shards 1–8)
+      - &deps_shard
+        name: 📦 Install deps (shards 1–8)
         if: matrix.shard != 9
         run: pip install curl_cffi
 
-      - name: 📦 Install deps (shard 9)
+      - &deps_shard9
+        name: 📦 Install deps (shard 9)
         if: matrix.shard == 9
         run: pip install pytz
 
-      - name: 🚀 Run shard 1–8 (daily.py) — advance fresh
+      # ─────────────────────────────────────────────────
+      # 🚀 12 in-job attempts per shard (advance mode).
+      #    Sleep: 10s, 20s, 20s, 20s, ...
+      #    Doom (exit 42) → sleep + next attempt.
+      #    Non-doom exit → bail immediately.
+      #    NOTE: MODE=advance does FRESH WRITE — each
+      #    successful attempt overwrites; partial attempts
+      #    never reach the write (ShardAbort exits early).
+      # ─────────────────────────────────────────────────
+      - &run_shard
+        name: 🚀 Run daily.py (advance) — max 12 attempts
         if: matrix.shard != 9
         env:
-          SHARD_ID:       ${{ matrix.shard }}
-          MODE:           advance
-          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES: "99999"
-        run: python daily.py
+          SHARD_ID:           ${{ matrix.shard }}
+          MODE:               advance
+          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:     "99999"
+          MAX_SHARD_RESTARTS: "12"
+        run: |
+          set +e
+          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
+          for attempt in $(seq 1 "$MAX_RESTARTS"); do
+            echo "═══════════════════════════════════════════════════════════"
+            echo "🚀 ADVANCE SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
+            echo "═══════════════════════════════════════════════════════════"
+            pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
+            python daily.py
+            RC=$?
 
-      - name: 🚀 Run shard 9 (daily9.py) — advance fresh
+            if [ "$RC" -eq 0 ]; then
+              echo "✅ ADVANCE SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
+              exit 0
+            fi
+
+            if [ "$RC" -eq 42 ]; then
+              echo "💀 ADVANCE SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
+              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
+                SLEEP_TIME=$((attempt * 10))
+                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
+                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
+                sleep "$SLEEP_TIME"
+              fi
+            else
+              echo "❌ ADVANCE SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
+              exit "$RC"
+            fi
+          done
+          echo "❌ ADVANCE SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
+          exit 1
+
+      - &run_shard9
+        name: 🚀 Run shard 9 (daily9.py) — advance fresh
         if: matrix.shard == 9
         env:
           MODE:                    advance
@@ -182,7 +230,8 @@ jobs:
           CUTOFF_MINUTES_DISTRICT: "99999"
         run: python daily9.py
 
-      - name: 💾 Commit & push advance data to assetz
+      - &push
+        name: 💾 Commit & push advance data to assetz
         working-directory: output
         run: |
           git config user.name  "github-actions"
