@@ -83,7 +83,7 @@ jobs:
     needs: precheck
     if: needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -169,15 +169,50 @@ jobs:
         if: matrix.shard == 9
         run: pip install pytz
 
-      - name: 🚀 Run shard 1–8 (daily.py)
+      - name: 🚀 Run shard 1–8 (daily.py) — with 403-abort restart
         if: matrix.shard != 9
         env:
-          SHARD_ID:       ${{ matrix.shard }}
-          MODE:           daily
-          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES: ${{ needs.precheck.outputs.cutoff_minutes }}
-        run: python daily.py
+          SHARD_ID:           ${{ matrix.shard }}
+          MODE:               daily
+          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
+          MAX_SHARD_RESTARTS: "3"
+        run: |
+          set +e
+          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-3}"
+          for attempt in $(seq 1 "$MAX_RESTARTS"); do
+            echo "═══════════════════════════════════════════════════════════"
+            echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
+            echo "═══════════════════════════════════════════════════════════"
+
+            # Re-install dependencies fresh (per restart)
+            pip install --quiet --disable-pip-version-check \
+              --force-reinstall curl_cffi
+
+            python daily.py
+            RC=$?
+
+            if [ "$RC" -eq 0 ]; then
+              echo "✅ SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
+              exit 0
+            fi
+
+            if [ "$RC" -eq 42 ]; then
+              echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom detected on attempt ${attempt}"
+              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
+                SLEEP_TIME=$((30 * attempt))
+                echo "⏸️  Cooldown ${SLEEP_TIME}s before FULL shard restart..."
+                sleep "$SLEEP_TIME"
+              fi
+            else
+              echo "❌ SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
+              exit "$RC"
+            fi
+          done
+
+          echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} FULL RESTARTS"
+          exit 1
 
       - name: 🚀 Run shard 9 (daily9.py)
         if: matrix.shard == 9
