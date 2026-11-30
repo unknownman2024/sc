@@ -2,25 +2,10 @@ name: BMS DailyBO 1to9 + Combine + Market Strip
 
 on:
   workflow_dispatch:
-    inputs:
-      respawn_shard:
-        description: 'Respawn a single shard (1-9). Empty = full run.'
-        required: false
-        default: ''
-      respawn_count:
-        description: 'Respawn generation (0-3). Set automatically.'
-        required: false
-        default: '0'
-
-run-name: >-
-  ${{ inputs.respawn_shard != '' &&
-      format('BMS respawn shard {0} (count {1})',
-             inputs.respawn_shard, inputs.respawn_count) ||
-      'BMS DailyBO 1to9 + Combine + Market Strip' }}
 
 permissions:
   contents: write
-  actions:  write          # ← required to dispatch respawn runs
+  actions: read
 
 env:
   PRIVATE_REPO: unknownman2024/assetz
@@ -35,9 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_run:      ${{ steps.check.outputs.should_run }}
-      is_respawn:      ${{ steps.datecfg.outputs.is_respawn }}
-      shard_matrix:    ${{ steps.datecfg.outputs.shard_matrix }}
-      respawn_count:   ${{ steps.datecfg.outputs.respawn_count }}
       date_code:       ${{ steps.datecfg.outputs.date_code }}
       date_district:   ${{ steps.datecfg.outputs.date_district }}
       base_dir:        ${{ steps.datecfg.outputs.base_dir }}
@@ -52,8 +34,6 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const respawn = ('${{ inputs.respawn_shard }}' || '').trim();
-            if (respawn) { core.setOutput("should_run", "true"); return; }
             const runs = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner, repo: context.repo.repo,
               workflow_id: "dailymain.yml", status: "in_progress", per_page: 100
@@ -63,9 +43,6 @@ jobs:
 
       - name: Compute date & paths
         id: datecfg
-        env:
-          RESPAWN_SHARD: ${{ inputs.respawn_shard }}
-          RESPAWN_COUNT: ${{ inputs.respawn_count }}
         run: |
           python3 << 'PYEOF'
           import os
@@ -82,30 +59,19 @@ jobs:
           marketstrip_out = "output/data/marketstrip.json"
           cutoff          = "210"
 
-          respawn_shard = os.environ.get("RESPAWN_SHARD", "").strip()
-          respawn_count = os.environ.get("RESPAWN_COUNT", "0").strip() or "0"
-          is_respawn    = "true" if respawn_shard else "false"
-          shard_matrix  = f"[{respawn_shard}]" if respawn_shard else "[1,2,3,4,5,6,7,8,9]"
-
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a") as f:
-              for k, v in [
-                  ("date_code", date_code),
-                  ("date_district", date_district),
-                  ("base_dir", base_dir),
-                  ("data_root", data_root),
-                  ("log_root", log_root),
-                  ("marketstrip_out", marketstrip_out),
-                  ("cutoff_minutes", cutoff),
-                  ("is_respawn", is_respawn),
-                  ("shard_matrix", shard_matrix),
-                  ("respawn_count", respawn_count),
-              ]:
-                  f.write(f"{k}={v}\n")
+              f.write(f"date_code={date_code}\n")
+              f.write(f"date_district={date_district}\n")
+              f.write(f"base_dir={base_dir}\n")
+              f.write(f"data_root={data_root}\n")
+              f.write(f"log_root={log_root}\n")
+              f.write(f"marketstrip_out={marketstrip_out}\n")
+              f.write(f"cutoff_minutes={cutoff}\n")
           PYEOF
 
 # =====================================================
-# 1️⃣ SHARDS — dynamic matrix, 3 attempts, parallel respawn
+# 1️⃣ SHARDS — independent, self-respawning, no cross-wait
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
@@ -116,15 +82,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.precheck.outputs.shard_matrix) }}
+        shard: [1,2,3,4,5,6,7,8,9]
 
     steps:
-      - name: 🧾 Checkout public code repo
+      - &co_public
+        name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: 🧾 Checkout private assetz repo (into output/)
+      - &co_private
+        name: 🧾 Checkout private assetz repo (into output/)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
@@ -132,12 +100,14 @@ jobs:
           path:       output
           fetch-depth: 0
 
-      - name: 🐍 Setup Python
+      - &setup_py
+        name: 🐍 Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 🔓 Decrypt Python files
+      - &decrypt
+        name: 🔓 Decrypt Python files
         env:
           CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
         run: |
@@ -185,37 +155,39 @@ jobs:
           print(f"✅ Decrypted {count} Python file(s)")
           PYEOF
 
-      - name: 📦 Install deps (shards 1–8)
+      - &deps_shard
+        name: 📦 Install deps (shards 1–8)
         if: matrix.shard != 9
         run: pip install curl_cffi
 
-      - name: 📦 Install deps (shard 9)
+      - &deps_shard9
+        name: 📦 Install deps (shard 9)
         if: matrix.shard == 9
         run: pip install pytz
 
       # ─────────────────────────────────────────────────
-      # 🚀 3 in-job attempts → on exhaustion, dispatch a
-      #    parallel respawn workflow run (up to 3 per shard).
-      #    Other shards are never blocked.
+      # 🚀 12 in-job attempts per shard.
+      #    = 3 in-process retries + 3 respawns × 3 attempts
+      #    Sleep between attempts: 10s, 20s, 20s, 20s, ...
+      #    Doom (exit 42) → sleep + next attempt (immediate).
+      #    Non-doom exit → bail immediately.
       # ─────────────────────────────────────────────────
-      - name: 🚀 Run daily.py (3 attempts + up to 3 parallel respawns)
+      - &run_shard
+        name: 🚀 Run daily.py with self-respawn (max 12 attempts)
         if: matrix.shard != 9
         env:
-          SHARD_ID:       ${{ matrix.shard }}
-          MODE:           daily
-          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES: ${{ needs.precheck.outputs.cutoff_minutes }}
-          RESPAWN_COUNT:  ${{ needs.precheck.outputs.respawn_count }}
-          GH_TOKEN:       ${{ secrets.GITHUB_TOKEN }}
+          SHARD_ID:           ${{ matrix.shard }}
+          MODE:               daily
+          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
+          MAX_SHARD_RESTARTS: "15"
         run: |
           set +e
-          MAX_ATTEMPTS=3
-          RESPAWN_COUNT="${RESPAWN_COUNT:-0}"
-
-          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
+          for attempt in $(seq 1 "$MAX_RESTARTS"); do
             echo "═══════════════════════════════════════════════════════════"
-            echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt}/${MAX_ATTEMPTS}  (respawn ${RESPAWN_COUNT}/3)"
+            echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
             echo "═══════════════════════════════════════════════════════════"
             pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
             python daily.py
@@ -226,34 +198,24 @@ jobs:
               exit 0
             fi
 
-            echo "❌ SHARD ${SHARD_ID} attempt ${attempt} failed (exit=${RC})"
-            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
-              SLEEP_TIME=$(( attempt * 10 ))
-              [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
-              echo "⏸️  Retry in ${SLEEP_TIME}s"
-              sleep "$SLEEP_TIME"
+            if [ "$RC" -eq 42 ]; then
+              echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
+              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
+                SLEEP_TIME=$((attempt * 10))
+                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
+                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
+                sleep "$SLEEP_TIME"
+              fi
+            else
+              echo "❌ SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
+              exit "$RC"
             fi
           done
-
-          # ── In-job attempts exhausted ────────────────────────────────
-          if [ "$RESPAWN_COUNT" -lt 3 ]; then
-            NEXT=$(( RESPAWN_COUNT + 1 ))
-            echo "🔄 Dispatching parallel respawn for shard ${SHARD_ID} (${NEXT}/3)"
-            gh workflow run dailymain.yml \
-              --ref "${{ github.ref_name }}" \
-              -f respawn_shard="${SHARD_ID}" \
-              -f respawn_count="${NEXT}"
-            if [ $? -eq 0 ]; then
-              echo "✅ Respawn dispatched — handoff complete (combine will wait)"
-              exit 0
-            fi
-            echo "⚠️ Respawn dispatch FAILED"
-          else
-            echo "💀 Shard ${SHARD_ID} exhausted all respawns"
-          fi
+          echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
           exit 1
 
-      - name: 🚀 Run daily9.py
+      - &run_shard9
+        name: 🚀 Run daily9.py
         if: matrix.shard == 9
         env:
           MODE:          daily
@@ -262,7 +224,8 @@ jobs:
           BASE_DIR:      ${{ needs.precheck.outputs.base_dir }}
         run: python daily9.py
 
-      - name: 💾 Commit & push to assetz
+      - &push
+        name: 💾 Commit & push to assetz
         working-directory: output
         run: |
           git config user.name  "github-actions"
@@ -285,17 +248,14 @@ jobs:
           git push --force-with-lease origin main || true
 
 # =====================================================
-# 2️⃣ COMBINE — skip on respawn + wait for pending respawns
+# 2️⃣ COMBINE — unchanged except `needs` back to shards
 # =====================================================
   combine:
     name: Combine all shards (Safe)
     needs: [precheck, shards]
-    if: |
-      always() &&
-      needs.precheck.outputs.should_run == 'true' &&
-      needs.precheck.outputs.is_respawn != 'true'
+    if: always() && needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     concurrency:
       group: bms-combiner
       cancel-in-progress: false
@@ -316,45 +276,6 @@ jobs:
       - name: 🛑 Skip combiner
         if: steps.active_check.outputs.skip == 'true'
         run: echo "🚫 Another run active — skipping." && exit 0
-
-      - name: 🕒 Wait for pending respawns
-        if: steps.active_check.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          MAX_WAIT=1800
-          START=$(date +%s)
-          GRACE_DONE=false
-          while true; do
-            ELAPSED=$(( $(date +%s) - START ))
-            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
-              echo "⏱️ Max wait (${MAX_WAIT}s) reached — proceeding with combine"
-              break
-            fi
-
-            PENDING=$(gh run list \
-              --workflow=dailymain.yml \
-              --status=in_progress \
-              --limit 100 \
-              --json displayTitle 2>/dev/null \
-              | python3 -c "import json,sys;print(sum(1 for r in json.load(sys.stdin) if 'respawn' in r.get('displayTitle','').lower()))" \
-              || echo 0)
-
-            if [ "$PENDING" -eq 0 ]; then
-              if [ "$GRACE_DONE" = "true" ]; then
-                echo "✅ No pending respawns — proceeding"
-                break
-              fi
-              echo "⏳ No pending respawns — 60s grace to catch chained respawns"
-              sleep 60
-              GRACE_DONE=true
-              continue
-            fi
-
-            echo "⏳ $PENDING respawn(s) in progress — sleeping 30s"
-            GRACE_DONE=false
-            sleep 30
-          done
 
       - name: 🧾 Checkout public code repo
         if: steps.active_check.outputs.skip != 'true'
@@ -477,7 +398,7 @@ jobs:
           exit 1
 
 # =====================================================
-# 4️⃣ MARKET STRIP — skip on respawn
+# 4️⃣ MARKET STRIP (unchanged)
 # =====================================================
   market-strip:
     name: Generate Market Strip
@@ -485,7 +406,6 @@ jobs:
     if: |
       always() &&
       needs.precheck.outputs.should_run == 'true' &&
-      needs.precheck.outputs.is_respawn != 'true' &&
       (
         needs.combine.result == 'success' ||
         needs.retry-combine.result == 'success'
