@@ -2,12 +2,27 @@ name: BMS Advance 1to9 + Combine
 
 on:
   workflow_dispatch:
+    inputs:
+      respawn_shard:
+        description: 'Respawn a single shard (1-9). Empty = full run.'
+        required: false
+        default: ''
+      respawn_count:
+        description: 'Respawn generation (0-3). Set automatically.'
+        required: false
+        default: '0'
   schedule:
     - cron: "0 * * * *"
 
+run-name: >-
+  ${{ inputs.respawn_shard != '' &&
+      format('BMS advance respawn shard {0} (count {1})',
+             inputs.respawn_shard, inputs.respawn_count) ||
+      'BMS Advance 1to9 + Combine' }}
+
 permissions:
   contents: write
-  actions: read
+  actions:  write          # ← required to dispatch respawn runs
 
 env:
   PRIVATE_REPO: unknownman2024/assetz
@@ -22,6 +37,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_run:    ${{ steps.check.outputs.should_run }}
+      is_respawn:    ${{ steps.datecfg.outputs.is_respawn }}
+      shard_matrix:  ${{ steps.datecfg.outputs.shard_matrix }}
+      respawn_count: ${{ steps.datecfg.outputs.respawn_count }}
       date_code:     ${{ steps.datecfg.outputs.date_code }}
       date_district: ${{ steps.datecfg.outputs.date_district }}
       base_dir:      ${{ steps.datecfg.outputs.base_dir }}
@@ -33,6 +51,8 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
+            const respawn = ('${{ inputs.respawn_shard }}' || '').trim();
+            if (respawn) { core.setOutput("should_run", "true"); return; }
             const runs = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner, repo: context.repo.repo,
               workflow_id: "advancemain.yml", status: "in_progress", per_page: 100
@@ -42,6 +62,9 @@ jobs:
 
       - name: Compute tomorrow IST + paths
         id: datecfg
+        env:
+          RESPAWN_SHARD: ${{ inputs.respawn_shard }}
+          RESPAWN_COUNT: ${{ inputs.respawn_count }}
         run: |
           python3 << 'PYEOF'
           import os
@@ -57,19 +80,31 @@ jobs:
           base_dir = f"output/advance/data/{date_code}"
           log_root = "output/advance/logs"
 
+          respawn_shard = os.environ.get("RESPAWN_SHARD", "").strip()
+          respawn_count = os.environ.get("RESPAWN_COUNT", "0").strip() or "0"
+          is_respawn    = "true" if respawn_shard else "false"
+          shard_matrix  = f"[{respawn_shard}]" if respawn_shard else "[1,2,3,4,5,6,7,8,9]"
+
           print(f"📅 MODE=advance  target={date_district}  cutoff=99999")
           print(f"📁 base_dir={base_dir}")
+          print(f"🔁 is_respawn={is_respawn}  matrix={shard_matrix}  count={respawn_count}")
 
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a") as f:
-              f.write(f"date_code={date_code}\n")
-              f.write(f"date_district={date_district}\n")
-              f.write(f"base_dir={base_dir}\n")
-              f.write(f"log_root={log_root}\n")
+              for k, v in [
+                  ("date_code", date_code),
+                  ("date_district", date_district),
+                  ("base_dir", base_dir),
+                  ("log_root", log_root),
+                  ("is_respawn", is_respawn),
+                  ("shard_matrix", shard_matrix),
+                  ("respawn_count", respawn_count),
+              ]:
+                  f.write(f"{k}={v}\n")
           PYEOF
 
 # =====================================================
-# 1️⃣ SHARDS — independent, self-respawning, no cross-wait
+# 1️⃣ SHARDS — dynamic matrix, 3 attempts, parallel respawn
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
@@ -80,17 +115,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1,2,3,4,5,6,7,8,9]
+        shard: ${{ fromJSON(needs.precheck.outputs.shard_matrix) }}
 
     steps:
-      - &co_public
-        name: 🧾 Checkout public code repo
+      - name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - &co_private
-        name: 🧾 Checkout private assetz repo (into output/)
+      - name: 🧾 Checkout private assetz repo (into output/)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
@@ -98,14 +131,12 @@ jobs:
           path:       output
           fetch-depth: 0
 
-      - &setup_py
-        name: 🐍 Setup Python
+      - name: 🐍 Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - &decrypt
-        name: 🔓 Decrypt Python files
+      - name: 🔓 Decrypt Python files
         env:
           CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
         run: |
@@ -158,41 +189,41 @@ jobs:
           print(f"✅ Decrypted {count} Python file(s)")
           PYEOF
 
-      - &deps_shard
-        name: 📦 Install deps (shards 1–8)
+      - name: 📦 Install deps (shards 1–8)
         if: matrix.shard != 9
         run: pip install curl_cffi
 
-      - &deps_shard9
-        name: 📦 Install deps (shard 9)
+      - name: 📦 Install deps (shard 9)
         if: matrix.shard == 9
         run: pip install pytz
 
       # ─────────────────────────────────────────────────
-      # 🚀 12 in-job attempts per shard (advance mode).
-      #    Sleep: 10s, 20s, 20s, 20s, ...
-      #    Doom (exit 42) → sleep + next attempt.
-      #    Non-doom exit → bail immediately.
+      # 🚀 3 in-job attempts → on exhaustion, dispatch a
+      #    parallel respawn workflow run (up to 3 per shard).
+      #    Other shards are never blocked.
+      #
       #    NOTE: MODE=advance does FRESH WRITE — each
       #    successful attempt overwrites; partial attempts
       #    never reach the write (ShardAbort exits early).
       # ─────────────────────────────────────────────────
-      - &run_shard
-        name: 🚀 Run daily.py (advance) — max 12 attempts
+      - name: 🚀 Run daily.py (advance) — 3 attempts + up to 3 parallel respawns
         if: matrix.shard != 9
         env:
-          SHARD_ID:           ${{ matrix.shard }}
-          MODE:               advance
-          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES:     "99999"
-          MAX_SHARD_RESTARTS: "12"
+          SHARD_ID:       ${{ matrix.shard }}
+          MODE:           advance
+          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES: "99999"
+          RESPAWN_COUNT:  ${{ needs.precheck.outputs.respawn_count }}
+          GH_TOKEN:       ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
-          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
-          for attempt in $(seq 1 "$MAX_RESTARTS"); do
+          MAX_ATTEMPTS=3
+          RESPAWN_COUNT="${RESPAWN_COUNT:-0}"
+
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             echo "═══════════════════════════════════════════════════════════"
-            echo "🚀 ADVANCE SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
+            echo "🚀 ADVANCE SHARD ${SHARD_ID} — ATTEMPT ${attempt}/${MAX_ATTEMPTS}  (respawn ${RESPAWN_COUNT}/3)"
             echo "═══════════════════════════════════════════════════════════"
             pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
             python daily.py
@@ -203,24 +234,34 @@ jobs:
               exit 0
             fi
 
-            if [ "$RC" -eq 42 ]; then
-              echo "💀 ADVANCE SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
-              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
-                SLEEP_TIME=$((attempt * 10))
-                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
-                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
-                sleep "$SLEEP_TIME"
-              fi
-            else
-              echo "❌ ADVANCE SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
-              exit "$RC"
+            echo "❌ ADVANCE SHARD ${SHARD_ID} attempt ${attempt} failed (exit=${RC})"
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              SLEEP_TIME=$(( attempt * 10 ))
+              [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
+              echo "⏸️  Retry in ${SLEEP_TIME}s"
+              sleep "$SLEEP_TIME"
             fi
           done
-          echo "❌ ADVANCE SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
+
+          # ── In-job attempts exhausted ────────────────────────────────
+          if [ "$RESPAWN_COUNT" -lt 3 ]; then
+            NEXT=$(( RESPAWN_COUNT + 1 ))
+            echo "🔄 Dispatching parallel respawn for advance shard ${SHARD_ID} (${NEXT}/3)"
+            gh workflow run advancemain.yml \
+              --ref "${{ github.ref_name }}" \
+              -f respawn_shard="${SHARD_ID}" \
+              -f respawn_count="${NEXT}"
+            if [ $? -eq 0 ]; then
+              echo "✅ Respawn dispatched — handoff complete (combine will wait)"
+              exit 0
+            fi
+            echo "⚠️ Respawn dispatch FAILED"
+          else
+            echo "💀 Advance shard ${SHARD_ID} exhausted all respawns"
+          fi
           exit 1
 
-      - &run_shard9
-        name: 🚀 Run shard 9 (daily9.py) — advance fresh
+      - name: 🚀 Run shard 9 (daily9.py) — advance fresh
         if: matrix.shard == 9
         env:
           MODE:                    advance
@@ -230,8 +271,7 @@ jobs:
           CUTOFF_MINUTES_DISTRICT: "99999"
         run: python daily9.py
 
-      - &push
-        name: 💾 Commit & push advance data to assetz
+      - name: 💾 Commit & push advance data to assetz
         working-directory: output
         run: |
           git config user.name  "github-actions"
@@ -257,14 +297,17 @@ jobs:
           git push --force-with-lease origin main || true
 
 # =====================================================
-# 2️⃣ COMBINER
+# 2️⃣ COMBINER — skip on respawn + wait for pending respawns
 # =====================================================
   combine:
     name: Combine advance shards (Safe)
     needs: [precheck, shards]
-    if: always() && needs.precheck.outputs.should_run == 'true'
+    if: |
+      always() &&
+      needs.precheck.outputs.should_run == 'true' &&
+      needs.precheck.outputs.is_respawn != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     concurrency:
       group: bms-advance-combiner
       cancel-in-progress: false
@@ -285,6 +328,45 @@ jobs:
       - name: 🛑 Skip combiner
         if: steps.active_check.outputs.skip == 'true'
         run: echo "🚫 Another advance run active — skipping." && exit 0
+
+      - name: 🕒 Wait for pending advance respawns
+        if: steps.active_check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          MAX_WAIT=1800
+          START=$(date +%s)
+          GRACE_DONE=false
+          while true; do
+            ELAPSED=$(( $(date +%s) - START ))
+            if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
+              echo "⏱️ Max wait (${MAX_WAIT}s) reached — proceeding with combine"
+              break
+            fi
+
+            PENDING=$(gh run list \
+              --workflow=advancemain.yml \
+              --status=in_progress \
+              --limit 100 \
+              --json displayTitle 2>/dev/null \
+              | python3 -c "import json,sys;print(sum(1 for r in json.load(sys.stdin) if 'respawn' in r.get('displayTitle','').lower()))" \
+              || echo 0)
+
+            if [ "$PENDING" -eq 0 ]; then
+              if [ "$GRACE_DONE" = "true" ]; then
+                echo "✅ No pending advance respawns — proceeding"
+                break
+              fi
+              echo "⏳ No pending advance respawns — 60s grace to catch chained respawns"
+              sleep 60
+              GRACE_DONE=true
+              continue
+            fi
+
+            echo "⏳ $PENDING advance respawn(s) in progress — sleeping 30s"
+            GRACE_DONE=false
+            sleep 30
+          done
 
       - name: 🧾 Checkout public code repo
         if: steps.active_check.outputs.skip != 'true'
@@ -358,7 +440,10 @@ jobs:
   retry-combine:
     name: Auto retry advance combiner
     needs: [precheck, combine]
-    if: always() && needs.combine.result == 'failure'
+    if: |
+      always() &&
+      needs.combine.result == 'failure' &&
+      needs.precheck.outputs.is_respawn != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
