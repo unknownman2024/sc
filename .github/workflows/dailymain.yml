@@ -71,7 +71,7 @@ jobs:
           PYEOF
 
 # =====================================================
-# 1️⃣ SHARDS — initial run (matrix 1..9)
+# 1️⃣ SHARDS — independent, self-respawning, no cross-wait
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
@@ -165,8 +165,15 @@ jobs:
         if: matrix.shard == 9
         run: pip install pytz
 
+      # ─────────────────────────────────────────────────
+      # 🚀 12 in-job attempts per shard.
+      #    = 3 in-process retries + 3 respawns × 3 attempts
+      #    Sleep between attempts: 10s, 20s, 20s, 20s, ...
+      #    Doom (exit 42) → sleep + next attempt (immediate).
+      #    Non-doom exit → bail immediately.
+      # ─────────────────────────────────────────────────
       - &run_shard
-        name: 🚀 Run daily.py with 3 in-process restarts
+        name: 🚀 Run daily.py with self-respawn (max 12 attempts)
         if: matrix.shard != 9
         env:
           SHARD_ID:           ${{ matrix.shard }}
@@ -174,10 +181,10 @@ jobs:
           DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
           BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
           CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
-          MAX_SHARD_RESTARTS: "3"
+          MAX_SHARD_RESTARTS: "12"
         run: |
           set +e
-          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-3}"
+          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
           for attempt in $(seq 1 "$MAX_RESTARTS"); do
             echo "═══════════════════════════════════════════════════════════"
             echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
@@ -185,15 +192,18 @@ jobs:
             pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
             python daily.py
             RC=$?
+
             if [ "$RC" -eq 0 ]; then
               echo "✅ SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
               exit 0
             fi
+
             if [ "$RC" -eq 42 ]; then
               echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
               if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
-                SLEEP_TIME=$((30 * attempt))
-                echo "⏸️  Cooldown ${SLEEP_TIME}s before FULL shard restart..."
+                SLEEP_TIME=$((attempt * 10))
+                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
+                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
                 sleep "$SLEEP_TIME"
               fi
             else
@@ -201,7 +211,7 @@ jobs:
               exit "$RC"
             fi
           done
-          echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} FULL RESTARTS"
+          echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
           exit 1
 
       - &run_shard9
@@ -225,7 +235,7 @@ jobs:
             echo "ℹ️ No changes"
             exit 0
           fi
-          git commit -m "BMS shard — ${{ needs.precheck.outputs.date_district }}"
+          git commit -m "BMS shard ${{ matrix.shard }} — ${{ needs.precheck.outputs.date_district }}"
           for i in 1 2 3 4 5; do
             git pull --rebase origin main || true
             if git push origin main; then
@@ -238,177 +248,11 @@ jobs:
           git push --force-with-lease origin main || true
 
 # =====================================================
-# 🔍 DETECT-1 — which "Shard N" jobs failed?
-# =====================================================
-  detect-1:
-    name: Detect failed (initial)
-    needs: [precheck, shards]
-    if: always() && needs.precheck.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.scan.outputs.matrix }}
-      count:  ${{ steps.scan.outputs.count }}
-    steps:
-      - id: scan
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const rx = /^Shard (\d+)$/;
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
-            });
-            const failed = [];
-            for (const j of jobs) {
-              const m = rx.exec(j.name);
-              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
-            }
-            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
-            core.setOutput("matrix", matrix);
-            core.setOutput("count", String(failed.length));
-            core.info(`failed=${JSON.stringify(failed)} matrix=${matrix}`);
-
-# =====================================================
-# 2️⃣ RESPAWN-1
-# =====================================================
-  respawn-1:
-    name: Respawn1 ${{ matrix.shard }}
-    needs: [precheck, detect-1]
-    if: |
-      always() &&
-      needs.precheck.outputs.should_run == 'true' &&
-      needs.detect-1.outputs.count != '0' &&
-      needs.detect-1.outputs.count != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.detect-1.outputs.matrix) }}
-    steps:
-      - *co_public
-      - *co_private
-      - *setup_py
-      - *decrypt
-      - *deps_shard
-      - *deps_shard9
-      - *run_shard
-      - *run_shard9
-      - *push
-
-  detect-2:
-    name: Detect failed (respawn1)
-    needs: [precheck, respawn-1]
-    if: always() && needs.precheck.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.scan.outputs.matrix }}
-      count:  ${{ steps.scan.outputs.count }}
-    steps:
-      - id: scan
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const rx = /^Respawn1 (\d+)$/;
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
-            });
-            const failed = [];
-            for (const j of jobs) {
-              const m = rx.exec(j.name);
-              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
-            }
-            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
-            core.setOutput("matrix", matrix);
-            core.setOutput("count", String(failed.length));
-
-# =====================================================
-# 3️⃣ RESPAWN-2
-# =====================================================
-  respawn-2:
-    name: Respawn2 ${{ matrix.shard }}
-    needs: [precheck, detect-2]
-    if: |
-      always() &&
-      needs.precheck.outputs.should_run == 'true' &&
-      needs.detect-2.outputs.count != '0' &&
-      needs.detect-2.outputs.count != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.detect-2.outputs.matrix) }}
-    steps:
-      - *co_public
-      - *co_private
-      - *setup_py
-      - *decrypt
-      - *deps_shard
-      - *deps_shard9
-      - *run_shard
-      - *run_shard9
-      - *push
-
-  detect-3:
-    name: Detect failed (respawn2)
-    needs: [precheck, respawn-2]
-    if: always() && needs.precheck.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.scan.outputs.matrix }}
-      count:  ${{ steps.scan.outputs.count }}
-    steps:
-      - id: scan
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const rx = /^Respawn2 (\d+)$/;
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
-            });
-            const failed = [];
-            for (const j of jobs) {
-              const m = rx.exec(j.name);
-              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
-            }
-            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
-            core.setOutput("matrix", matrix);
-            core.setOutput("count", String(failed.length));
-
-# =====================================================
-# 4️⃣ RESPAWN-3 — final allowed restart per shard
-# =====================================================
-  respawn-3:
-    name: Respawn3 ${{ matrix.shard }}
-    needs: [precheck, detect-3]
-    if: |
-      always() &&
-      needs.precheck.outputs.should_run == 'true' &&
-      needs.detect-3.outputs.count != '0' &&
-      needs.detect-3.outputs.count != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJson(needs.detect-3.outputs.matrix) }}
-    steps:
-      - *co_public
-      - *co_private
-      - *setup_py
-      - *decrypt
-      - *deps_shard
-      - *deps_shard9
-      - *run_shard
-      - *run_shard9
-      - *push
-
-# =====================================================
-# 5️⃣ COMBINE
+# 2️⃣ COMBINE — unchanged except `needs` back to shards
 # =====================================================
   combine:
     name: Combine all shards (Safe)
-    needs: [precheck, shards, respawn-1, respawn-2, respawn-3]
+    needs: [precheck, shards]
     if: always() && needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -489,7 +333,7 @@ jobs:
           exit 1
 
 # =====================================================
-# 6️⃣ AUTO RETRY COMBINER
+# 3️⃣ AUTO RETRY COMBINER (unchanged)
 # =====================================================
   retry-combine:
     name: Auto retry combiner
@@ -554,7 +398,7 @@ jobs:
           exit 1
 
 # =====================================================
-# 7️⃣ MARKET STRIP
+# 4️⃣ MARKET STRIP (unchanged)
 # =====================================================
   market-strip:
     name: Generate Market Strip
