@@ -6,7 +6,6 @@ import threading
 import signal
 import functools
 import sys
-import ipaddress
 from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cffi_requests
 
@@ -74,26 +73,6 @@ EXTRA_HEADERS = {
 }
 
 # =====================================================
-# IMPERSONATION PROFILE POOL
-#   Tried in random order at each identity creation.
-#   The first one that curl_cffi accepts on this runner wins.
-#   (Profile names differ slightly between curl_cffi versions,
-#   so probing at runtime is safer than hardcoding one.)
-# =====================================================
-IMPERSONATE_PROFILES = [
-    # Chrome desktop — most common real-world desktop UA
-    "chrome136", "chrome133a", "chrome131", "chrome124",
-    "chrome123", "chrome120", "chrome119", "chrome116",
-    "chrome110", "chrome107",
-    # Safari — macOS + iOS (mobile traffic is huge on BMS)
-    "safari18_0", "safari17_2_ios", "safari17_0", "safari15_5",
-    # Edge
-    "edge101", "edge99",
-    # Firefox
-    "firefox135", "firefox133",
-]
-
-# =====================================================
 # LOGGING
 # =====================================================
 def log(msg):
@@ -138,58 +117,27 @@ def hard_timeout(seconds):
 thread_local    = threading.local()
 request_counter = 0
 
-# =====================================================
-# IP GENERATOR (cosmetic — only used in logs and optional XFF)
-#   RFC1918 + CGNAT + loopback + link-local + multicast
-#   + documentation + benchmark nets are all excluded.
-# =====================================================
-_RESERVED_NETS = [
-    ipaddress.IPv4Network("0.0.0.0/8"),
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("100.64.0.0/10"),      # CGNAT
-    ipaddress.IPv4Network("127.0.0.0/8"),
-    ipaddress.IPv4Network("169.254.0.0/16"),
-    ipaddress.IPv4Network("172.16.0.0/12"),      # full /12 now
-    ipaddress.IPv4Network("192.0.0.0/24"),
-    ipaddress.IPv4Network("192.0.2.0/24"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("198.18.0.0/15"),
-    ipaddress.IPv4Network("198.51.100.0/24"),
-    ipaddress.IPv4Network("203.0.113.0/24"),
-    ipaddress.IPv4Network("224.0.0.0/4"),
-    ipaddress.IPv4Network("240.0.0.0/4"),
+RESERVED_IP_BLOCKS = [
+    (0,   0),   (10,  10),  (100, 64),
+    (127, 127), (169, 169), (172, 16),
+    (172, 31),  (192, 0),   (192, 168),
+    (198, 18),  (224, 255),
 ]
 
 def random_public_ip():
     while True:
-        # 1.0.0.0 – 223.255.255.255 (all public IPv4 unicast space)
-        ip = ipaddress.IPv4Address(random.randint(0x01_00_00_00, 0xDF_FF_FF_FF))
-        if any(ip in net for net in _RESERVED_NETS):
+        a = random.randint(1, 223)
+        if any(lo <= a <= hi for lo, hi in RESERVED_IP_BLOCKS):
             continue
-        return str(ip)
+        return (
+            f"{a}.{random.randint(0, 255)}"
+            f".{random.randint(0, 255)}.{random.randint(1, 254)}"
+        )
 
 class Identity:
     def __init__(self):
-        # Try profiles in random order until one is supported
-        candidates = list(IMPERSONATE_PROFILES)
-        random.shuffle(candidates)
-
-        self.profile = None
-        self.session = None
-        for p in candidates:
-            try:
-                self.session = cffi_requests.Session(impersonate=p)
-                self.profile = p
-                break
-            except Exception:
-                continue
-
-        if self.session is None:
-            # Last-ditch fallback — generic family alias
-            self.session = cffi_requests.Session(impersonate="safari")
-            self.profile = "safari"
-
-        self.ip = random_public_ip()
+        self.session = cffi_requests.Session(impersonate="safari")
+        self.ip      = random_public_ip()
 
     def headers(self):
         h = dict(EXTRA_HEADERS)
@@ -204,8 +152,7 @@ def get_identity():
     global request_counter
     if not hasattr(thread_local, "identity"):
         thread_local.identity = Identity()
-        log(f"🧠 New identity (profile={thread_local.identity.profile}, "
-            f"client_ip={thread_local.identity.ip})")
+        log(f"🧠 New identity (client_ip={thread_local.identity.ip})")
     request_counter += 1
     if request_counter % IDENTITY_ROTATE_EVERY == 0:
         rotate_identity(f"periodic every {IDENTITY_ROTATE_EVERY}")
@@ -244,7 +191,7 @@ def fetch_api_raw(venue_code):
         "https://in.bookmyshow.com/api/v2/mobile/showtimes/byvenue"
         f"?venueCode={venue_code}&dateCode={DATE_CODE}"
     )
-    kwargs = dict(timeout=API_TIMEOUT, impersonate=ident.profile)
+    kwargs = dict(timeout=API_TIMEOUT, impersonate="safari")
     headers = ident.headers()
     if headers:
         kwargs["headers"] = headers
