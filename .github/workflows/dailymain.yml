@@ -13,7 +13,7 @@ env:
 jobs:
 
 # =====================================================
-# 0️⃣ PRECHECK + DATE CONFIG
+# 0️⃣ PRECHECK
 # =====================================================
   precheck:
     name: Precheck + date config
@@ -53,16 +53,11 @@ jobs:
 
           date_code     = today.strftime("%Y%m%d")
           date_district = today.strftime("%Y-%m-%d")
-
-          # All paths are inside output/ which IS the private repo checkout
           base_dir        = f"output/daily/data/{date_code}"
           data_root       = "output/daily/data"
           log_root        = "output/daily/logs"
           marketstrip_out = "output/data/marketstrip.json"
           cutoff          = "210"
-
-          print(f"📅 target={date_district}  cutoff={cutoff}m")
-          print(f"📁 base_dir={base_dir}")
 
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a") as f:
@@ -76,7 +71,7 @@ jobs:
           PYEOF
 
 # =====================================================
-# 1️⃣ SHARDS
+# 1️⃣ SHARDS — initial run (matrix 1..9)
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
@@ -90,12 +85,14 @@ jobs:
         shard: [1,2,3,4,5,6,7,8,9]
 
     steps:
-      - name: 🧾 Checkout public code repo
+      - &co_public
+        name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: 🧾 Checkout private assetz repo (into output/)
+      - &co_private
+        name: 🧾 Checkout private assetz repo (into output/)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
@@ -103,12 +100,14 @@ jobs:
           path:       output
           fetch-depth: 0
 
-      - name: 🐍 Setup Python
+      - &setup_py
+        name: 🐍 Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 🔓 Decrypt Python files
+      - &decrypt
+        name: 🔓 Decrypt Python files
         env:
           CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
         run: |
@@ -131,7 +130,6 @@ jobs:
 
           pw = os.environ.get("CODE_ENCRYPTION_PASSWORD", "")
           if not pw:
-              print("❌ CODE_ENCRYPTION_PASSWORD not set")
               sys.exit(1)
           password = pw.encode()
 
@@ -145,12 +143,8 @@ jobs:
               nonce = body[SALT_LEN:SALT_LEN+NONCE_LEN]
               ct    = body[SALT_LEN+NONCE_LEN:]
               try:
-                  kdf = PBKDF2HMAC(
-                      algorithm=hashes.SHA256(),
-                      length=32,
-                      salt=salt,
-                      iterations=PBKDF2_ITER,
-                  )
+                  kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                                   salt=salt, iterations=PBKDF2_ITER)
                   key = kdf.derive(password)
                   pt  = AESGCM(key).decrypt(nonce, ct, None)
               except Exception as e:
@@ -161,15 +155,18 @@ jobs:
           print(f"✅ Decrypted {count} Python file(s)")
           PYEOF
 
-      - name: 📦 Install deps (shards 1–8)
+      - &deps_shard
+        name: 📦 Install deps (shards 1–8)
         if: matrix.shard != 9
         run: pip install curl_cffi
 
-      - name: 📦 Install deps (shard 9)
+      - &deps_shard9
+        name: 📦 Install deps (shard 9)
         if: matrix.shard == 9
         run: pip install pytz
 
-      - name: 🚀 Run shard 1–8 (daily.py) — with 403-abort restart
+      - &run_shard
+        name: 🚀 Run daily.py with 3 in-process restarts
         if: matrix.shard != 9
         env:
           SHARD_ID:           ${{ matrix.shard }}
@@ -185,21 +182,15 @@ jobs:
             echo "═══════════════════════════════════════════════════════════"
             echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
             echo "═══════════════════════════════════════════════════════════"
-
-            # Re-install dependencies fresh (per restart)
-            pip install --quiet --disable-pip-version-check \
-              --force-reinstall curl_cffi
-
+            pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
             python daily.py
             RC=$?
-
             if [ "$RC" -eq 0 ]; then
               echo "✅ SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
               exit 0
             fi
-
             if [ "$RC" -eq 42 ]; then
-              echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom detected on attempt ${attempt}"
+              echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
               if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
                 SLEEP_TIME=$((30 * attempt))
                 echo "⏸️  Cooldown ${SLEEP_TIME}s before FULL shard restart..."
@@ -210,11 +201,11 @@ jobs:
               exit "$RC"
             fi
           done
-
           echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} FULL RESTARTS"
           exit 1
 
-      - name: 🚀 Run shard 9 (daily9.py)
+      - &run_shard9
+        name: 🚀 Run daily9.py
         if: matrix.shard == 9
         env:
           MODE:          daily
@@ -223,20 +214,18 @@ jobs:
           BASE_DIR:      ${{ needs.precheck.outputs.base_dir }}
         run: python daily9.py
 
-      - name: 💾 Commit & push to assetz
+      - &push
+        name: 💾 Commit & push to assetz
         working-directory: output
         run: |
           git config user.name  "github-actions"
           git config user.email "actions@github.com"
-
           git add daily/
           if git diff --cached --quiet; then
             echo "ℹ️ No changes"
             exit 0
           fi
-
-          git commit -m "BMS shard ${{ matrix.shard }} — ${{ needs.precheck.outputs.date_district }}"
-
+          git commit -m "BMS shard — ${{ needs.precheck.outputs.date_district }}"
           for i in 1 2 3 4 5; do
             git pull --rebase origin main || true
             if git push origin main; then
@@ -249,11 +238,177 @@ jobs:
           git push --force-with-lease origin main || true
 
 # =====================================================
-# 2️⃣ COMBINER
+# 🔍 DETECT-1 — which "Shard N" jobs failed?
+# =====================================================
+  detect-1:
+    name: Detect failed (initial)
+    needs: [precheck, shards]
+    if: always() && needs.precheck.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      count:  ${{ steps.scan.outputs.count }}
+    steps:
+      - id: scan
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const rx = /^Shard (\d+)$/;
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
+            });
+            const failed = [];
+            for (const j of jobs) {
+              const m = rx.exec(j.name);
+              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
+            }
+            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
+            core.setOutput("matrix", matrix);
+            core.setOutput("count", String(failed.length));
+            core.info(`failed=${JSON.stringify(failed)} matrix=${matrix}`);
+
+# =====================================================
+# 2️⃣ RESPAWN-1
+# =====================================================
+  respawn-1:
+    name: Respawn1 ${{ matrix.shard }}
+    needs: [precheck, detect-1]
+    if: |
+      always() &&
+      needs.precheck.outputs.should_run == 'true' &&
+      needs.detect-1.outputs.count != '0' &&
+      needs.detect-1.outputs.count != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.detect-1.outputs.matrix) }}
+    steps:
+      - *co_public
+      - *co_private
+      - *setup_py
+      - *decrypt
+      - *deps_shard
+      - *deps_shard9
+      - *run_shard
+      - *run_shard9
+      - *push
+
+  detect-2:
+    name: Detect failed (respawn1)
+    needs: [precheck, respawn-1]
+    if: always() && needs.precheck.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      count:  ${{ steps.scan.outputs.count }}
+    steps:
+      - id: scan
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const rx = /^Respawn1 (\d+)$/;
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
+            });
+            const failed = [];
+            for (const j of jobs) {
+              const m = rx.exec(j.name);
+              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
+            }
+            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
+            core.setOutput("matrix", matrix);
+            core.setOutput("count", String(failed.length));
+
+# =====================================================
+# 3️⃣ RESPAWN-2
+# =====================================================
+  respawn-2:
+    name: Respawn2 ${{ matrix.shard }}
+    needs: [precheck, detect-2]
+    if: |
+      always() &&
+      needs.precheck.outputs.should_run == 'true' &&
+      needs.detect-2.outputs.count != '0' &&
+      needs.detect-2.outputs.count != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.detect-2.outputs.matrix) }}
+    steps:
+      - *co_public
+      - *co_private
+      - *setup_py
+      - *decrypt
+      - *deps_shard
+      - *deps_shard9
+      - *run_shard
+      - *run_shard9
+      - *push
+
+  detect-3:
+    name: Detect failed (respawn2)
+    needs: [precheck, respawn-2]
+    if: always() && needs.precheck.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      count:  ${{ steps.scan.outputs.count }}
+    steps:
+      - id: scan
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const rx = /^Respawn2 (\d+)$/;
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId,
+            });
+            const failed = [];
+            for (const j of jobs) {
+              const m = rx.exec(j.name);
+              if (m && j.conclusion !== 'success') failed.push(parseInt(m[1]));
+            }
+            const matrix = failed.length ? JSON.stringify(failed) : "[0]";
+            core.setOutput("matrix", matrix);
+            core.setOutput("count", String(failed.length));
+
+# =====================================================
+# 4️⃣ RESPAWN-3 — final allowed restart per shard
+# =====================================================
+  respawn-3:
+    name: Respawn3 ${{ matrix.shard }}
+    needs: [precheck, detect-3]
+    if: |
+      always() &&
+      needs.precheck.outputs.should_run == 'true' &&
+      needs.detect-3.outputs.count != '0' &&
+      needs.detect-3.outputs.count != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.detect-3.outputs.matrix) }}
+    steps:
+      - *co_public
+      - *co_private
+      - *setup_py
+      - *decrypt
+      - *deps_shard
+      - *deps_shard9
+      - *run_shard
+      - *run_shard9
+      - *push
+
+# =====================================================
+# 5️⃣ COMBINE
 # =====================================================
   combine:
     name: Combine all shards (Safe)
-    needs: [precheck, shards]
+    needs: [precheck, shards, respawn-1, respawn-2, respawn-3]
     if: always() && needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -281,8 +436,7 @@ jobs:
       - name: 🧾 Checkout public code repo
         if: steps.active_check.outputs.skip != 'true'
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        with: { fetch-depth: 0 }
 
       - name: 🧾 Checkout private assetz repo
         if: steps.active_check.outputs.skip != 'true'
@@ -296,8 +450,7 @@ jobs:
       - name: 🐍 Setup Python
         if: steps.active_check.outputs.skip != 'true'
         uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+        with: { python-version: "3.11" }
 
       - name: 🔁 Safe combine + push
         if: steps.active_check.outputs.skip != 'true'
@@ -310,42 +463,33 @@ jobs:
         run: |
           set -e
           pip install pytz
-
           MAX_TRIES=6
           TRY=1
           while [ $TRY -le $MAX_TRIES ]; do
             echo "🔁 Combine attempt $TRY / $MAX_TRIES"
-
             cd output
             git config user.name  "github-actions"
             git config user.email "actions@github.com"
             git fetch origin main && git reset --hard origin/main
-
             cd ..
             python combine_dailyshards.py
-
             cd output
             git add daily/
             if git diff --cached --quiet; then
-              echo "✅ No changes after combine"
-              exit 0
+              echo "✅ No changes after combine"; exit 0
             fi
-
             git commit -m "Final combined BMS — ${{ needs.precheck.outputs.date_district }}"
-
             if git push origin main; then
-              echo "✅ Combine push successful"
-              exit 0
+              echo "✅ Combine push successful"; exit 0
             fi
             echo "⚠️ Push failed — retrying"
-            TRY=$((TRY+1))
-            sleep 5
+            TRY=$((TRY+1)); sleep 5
           done
           echo "❌ Combine failed after $MAX_TRIES attempts"
           exit 1
 
 # =====================================================
-# 3️⃣ AUTO RETRY COMBINER
+# 6️⃣ AUTO RETRY COMBINER
 # =====================================================
   retry-combine:
     name: Auto retry combiner
@@ -360,8 +504,7 @@ jobs:
     steps:
       - name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        with: { fetch-depth: 0 }
 
       - name: 🧾 Checkout private assetz repo
         uses: actions/checkout@v4
@@ -373,8 +516,7 @@ jobs:
 
       - name: 🐍 Setup Python
         uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+        with: { python-version: "3.11" }
 
       - name: 🔁 Retry combine + push
         env:
@@ -386,42 +528,33 @@ jobs:
         run: |
           set -e
           pip install pytz
-
           MAX_TRIES=6
           TRY=1
           while [ $TRY -le $MAX_TRIES ]; do
             echo "🔁 AUTO RETRY — Combine attempt $TRY / $MAX_TRIES"
-
             cd output
             git config user.name  "github-actions"
             git config user.email "actions@github.com"
             git fetch origin main && git reset --hard origin/main
-
             cd ..
             python combine_dailyshards.py
-
             cd output
             git add daily/
             if git diff --cached --quiet; then
-              echo "✅ No changes after retry combine"
-              exit 0
+              echo "✅ No changes after retry combine"; exit 0
             fi
-
             git commit -m "Final combined BMS — ${{ needs.precheck.outputs.date_district }} — retry"
-
             if git push origin main; then
-              echo "✅ AUTO RETRY COMBINE PUSH SUCCESSFUL"
-              exit 0
+              echo "✅ AUTO RETRY COMBINE PUSH SUCCESSFUL"; exit 0
             fi
             echo "⚠️ Retry push failed"
-            TRY=$((TRY+1))
-            sleep 5
+            TRY=$((TRY+1)); sleep 5
           done
           echo "❌ Auto retry combiner failed after $MAX_TRIES attempts"
           exit 1
 
 # =====================================================
-# 4️⃣ MARKET STRIP
+# 7️⃣ MARKET STRIP
 # =====================================================
   market-strip:
     name: Generate Market Strip
@@ -442,8 +575,7 @@ jobs:
     steps:
       - name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        with: { fetch-depth: 0 }
 
       - name: 🧾 Checkout private assetz repo
         uses: actions/checkout@v4
@@ -455,8 +587,7 @@ jobs:
 
       - name: 🐍 Set up Python
         uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+        with: { python-version: "3.12" }
 
       - name: 📦 Install deps
         run: python -m pip install --upgrade pip
@@ -476,15 +607,11 @@ jobs:
           set -e
           git config user.name  "github-actions[bot]"
           git config user.email "actions@github.com"
-
           git add data/
           if git diff --staged --quiet; then
-            echo "ℹ️ No changes to commit"
-            exit 0
+            echo "ℹ️ No changes to commit"; exit 0
           fi
-
           git commit -m "chore: marketstrip — ${{ needs.precheck.outputs.date_district }} [skip ci]"
-
           MAX_RETRIES=5
           RETRY=0
           while [ $RETRY -lt $MAX_RETRIES ]; do
@@ -492,8 +619,7 @@ jobs:
             git fetch origin main
             if git rebase origin/main; then
               if git push origin main; then
-                echo "✅ Market Strip push successful"
-                exit 0
+                echo "✅ Market Strip push successful"; exit 0
               fi
             else
               echo "⚠️ Rebase conflict — refreshing"
@@ -504,18 +630,15 @@ jobs:
               cd output
               git add data/
               if git diff --staged --quiet; then
-                echo "ℹ️ Market Strip already up to date"
-                exit 0
+                echo "ℹ️ Market Strip already up to date"; exit 0
               fi
               git commit -m "chore: marketstrip [skip ci]" || true
               if git push origin main; then
-                echo "✅ Market Strip push successful after refresh"
-                exit 0
+                echo "✅ Market Strip push successful after refresh"; exit 0
               fi
             fi
             echo "⚠️ Push failed. Retrying in 5s"
-            RETRY=$((RETRY+1))
-            sleep 5
+            RETRY=$((RETRY+1)); sleep 5
           done
           echo "❌ Market Strip push failed after $MAX_RETRIES attempts"
           exit 1
