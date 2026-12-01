@@ -165,54 +165,20 @@ jobs:
         if: matrix.shard == 9
         run: pip install pytz
 
-      # ─────────────────────────────────────────────────
-      # 🚀 12 in-job attempts per shard.
-      #    = 3 in-process retries + 3 respawns × 3 attempts
-      #    Sleep between attempts: 10s, 20s, 20s, 20s, ...
-      #    Doom (exit 42) → sleep + next attempt (immediate).
-      #    Non-doom exit → bail immediately.
-      # ─────────────────────────────────────────────────
+      # One process per shard. daily.py owns bounded transient retries.
+      # HTTP 403 / access-denied exits immediately; do not respawn to bypass it.
       - &run_shard
-        name: 🚀 Run daily.py with self-respawn (max 12 attempts)
+        name: 🚀 Run daily.py
         if: matrix.shard != 9
         env:
-          SHARD_ID:           ${{ matrix.shard }}
-          MODE:               daily
-          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
-          MAX_SHARD_RESTARTS: "15"
+          SHARD_ID:       ${{ matrix.shard }}
+          MODE:           daily
+          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES: ${{ needs.precheck.outputs.cutoff_minutes }}
         run: |
-          set +e
-          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
-          for attempt in $(seq 1 "$MAX_RESTARTS"); do
-            echo "═══════════════════════════════════════════════════════════"
-            echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
-            echo "═══════════════════════════════════════════════════════════"
-            pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
-            python daily.py
-            RC=$?
-
-            if [ "$RC" -eq 0 ]; then
-              echo "✅ SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
-              exit 0
-            fi
-
-            if [ "$RC" -eq 42 ]; then
-              echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom on attempt ${attempt}"
-              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
-                SLEEP_TIME=$((attempt * 10))
-                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
-                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
-                sleep "$SLEEP_TIME"
-              fi
-            else
-              echo "❌ SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
-              exit "$RC"
-            fi
-          done
-          echo "❌ SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
-          exit 1
+          pip install --quiet --disable-pip-version-check curl_cffi
+          python daily.py
 
       - &run_shard9
         name: 🚀 Run daily9.py
@@ -486,3 +452,4 @@ jobs:
           done
           echo "❌ Market Strip push failed after $MAX_RETRIES attempts"
           exit 1
+          
