@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cffi_requests
 
 # =====================================================
-# CONFIG
+# CONFIG — driven by YAML env vars
 # =====================================================
 SHARD_ID = int(os.environ.get("SHARD_ID", "1"))
 if not (1 <= SHARD_ID <= 8):
@@ -27,26 +27,16 @@ CUTOFF_MINUTES = int(os.environ.get("CUTOFF_MINUTES", "210"))
 
 API_TIMEOUT             = 15
 HARD_TIMEOUT            = 20
-MAX_ATTEMPTS_PER_VENUE  = 5
-IDENTITY_ROTATE_EVERY   = 600
-FAILURE_THRESHOLD       = 5
-
-# FIX: streak is counted on ATTEMPT-level failures (initial + retries),
-# across all venues. Any SUCCESS resets the streak. Rotation only fires
-# when the streak hits this threshold — and only BETWEEN attempts,
-# never mid-request.
-FAILURE_ROTATE_THRESHOLD = 3
-
+MAX_ATTEMPTS_PER_VENUE  = 5      # initial + 4 retries per venue
+IDENTITY_ROTATE_EVERY   = 600    # safety net only
+FAILURE_THRESHOLD       = 5      # consecutive venue failures -> cooldown
+FAILURE_ROTATE_THRESHOLD = 3     # total attempt failures -> rotate identity
 COOLDOWN_SECONDS        = 50
 BASE_DELAY              = 1.0
 MAX_DELAY               = 2.0
 RETRY_BACKOFF_MAX       = 4.0
 ROTATE_PAUSE_MIN        = 1.5
 ROTATE_PAUSE_MAX        = 3.0
-
-# FIX: doom is only declared after this many DISTINCT venues each fully
-# exhaust their retries with a confirmed 403/block.
-DOOM_VENUE_THRESHOLD    = 2
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -64,12 +54,13 @@ os.makedirs(LOG_DIR, exist_ok=True)
 DETAILED_FILE = f"{BASE_DIR}/detailed{SHARD_ID}.json"
 SUMMARY_FILE  = f"{BASE_DIR}/movie_summary{SHARD_ID}.json"
 LOG_FILE      = f"{LOG_DIR}/bms{SHARD_ID}.log"
-PROGRESS_FILE = f"{BASE_DIR}/progress{SHARD_ID}.json"
 
 VENUES_FILE   = f"venues{SHARD_ID}.json"
 
 # =====================================================
 # HEADER OPTIONS
+#   XFF / X-Real-IP disabled — they don't change source IP,
+#   and loopback/reserved values are a strong bot signal.
 # =====================================================
 USE_XFF       = False
 USE_X_REAL_IP = False
@@ -92,12 +83,13 @@ def log(msg):
         f.write(line + "\n")
 
 # =====================================================
-# HARD TIMEOUT
+# HARD TIMEOUT (main-thread only; no-op elsewhere)
 # =====================================================
 class TimeoutError(Exception):
     pass
 
 class ShardAbort(Exception):
+    """Shard is doomed (403 / Blocked HTML after full retries) — needs full restart."""
     pass
 
 def _timeout_handler(signum, frame):
@@ -174,41 +166,19 @@ def rotate_identity(reason=""):
 
 
 # =====================================================
-# FIX: ATTEMPT-level failure streak.
-#   - Counted on every attempt (initial + retries), across all venues.
-#   - A SUCCESS resets the streak to 0.
-#   - When streak hits FAILURE_ROTATE_THRESHOLD, we mark a pending rotation.
-#   - The pending rotation is APPLIED between attempts (never mid-request),
-#     so the next retry goes out on a fresh identity.
-#   - Crucially: when rotation fires mid-venue, we do NOT reset the
-#     venue's attempt counter — the venue still gets its full 5 shots,
-#     just split across identities. This is what keeps a failing venue
-#     from burning a single good identity, while still respecting
-#     "rotate on attempt streak".
+# FAILURE COUNTER -> ROTATE
+#   Counts every attempt-level failure (initial + retries),
+#   across all venues. At threshold, rotate identity.
 # =====================================================
-_attempt_failure_streak = 0
-_pending_rotation       = False
+_failure_count = 0
 
-def _note_attempt_failure():
-    global _attempt_failure_streak, _pending_rotation
-    _attempt_failure_streak += 1
-    if _attempt_failure_streak >= FAILURE_ROTATE_THRESHOLD:
-        _pending_rotation = True
-
-def _note_attempt_success():
-    global _attempt_failure_streak, _pending_rotation
-    _attempt_failure_streak = 0
-    _pending_rotation       = False
-
-def _apply_pending_rotation_if_any():
-    """Call this ONLY between attempts — never inside a request."""
-    global _attempt_failure_streak, _pending_rotation
-    if _pending_rotation:
-        log(f"🔁 {_attempt_failure_streak} attempt failures in a row "
-            f"– rotating identity")
-        rotate_identity("attempt failure streak")
-        _attempt_failure_streak = 0
-        _pending_rotation       = False
+def _note_failure():
+    global _failure_count
+    _failure_count += 1
+    if _failure_count >= FAILURE_ROTATE_THRESHOLD:
+        log(f"🔁 {_failure_count} failures accumulated – rotating identity")
+        rotate_identity("failure threshold")
+        _failure_count = 0
         time.sleep(random.uniform(ROTATE_PAUSE_MIN, ROTATE_PAUSE_MAX))
 
 # =====================================================
@@ -242,49 +212,29 @@ def fetch_api_raw(venue_code):
 
 
 def is_doom_error(err):
+    """Return True if the error is a confirmed block (403 or HTML wipe)."""
     s = str(err).lower()
     return "403" in s or "blocked" in s
 
 
-class _VenueExhausted(Exception):
-    def __init__(self, venue_code, err, doom):
-        self.venue_code = venue_code
-        self.err        = err
-        self.doom       = doom
-        super().__init__(f"{venue_code}: {MAX_ATTEMPTS_PER_VENUE}/"
-                         f"{MAX_ATTEMPTS_PER_VENUE} retries exhausted — {err}")
-
-
 def fetch_with_retry(venue_code):
-    """
-    FIX: rotation is applied BETWEEN attempts, driven by the attempt-level
-    failure streak. A success anywhere resets the streak. Attempts are
-    never reset by a rotation, so the venue still gets MAX_ATTEMPTS shots
-    total; the rotation just spreads them across identities when the
-    streak demands it.
-    """
-    last_err = None
     for attempt in range(1, MAX_ATTEMPTS_PER_VENUE + 1):
-        # Apply any pending rotation BEFORE this attempt goes out.
-        _apply_pending_rotation_if_any()
-
         try:
-            payload = fetch_api_raw(venue_code)
-            _note_attempt_success()
-            return payload
+            return fetch_api_raw(venue_code)
         except Exception as e:
-            last_err = e
-            _note_attempt_failure()
-
+            _note_failure()
             if attempt >= MAX_ATTEMPTS_PER_VENUE:
-                break
-
+                # 💀 5/5 retries exhausted — check if it's a confirmed block
+                if is_doom_error(e):
+                    raise ShardAbort(
+                        f"{venue_code}: {MAX_ATTEMPTS_PER_VENUE}/{MAX_ATTEMPTS_PER_VENUE} "
+                        f"retries exhausted with doom signal — {e}"
+                    ) from e
+                raise
             delay = min((2 ** attempt) + random.uniform(0, 1), RETRY_BACKOFF_MAX)
             log(f"🔄 Retry {attempt}/{MAX_ATTEMPTS_PER_VENUE} for "
                 f"{venue_code} in {delay:.1f}s")
             time.sleep(delay)
-
-    raise _VenueExhausted(venue_code, last_err, is_doom_error(last_err))
 
 # =====================================================
 # TIME HELPERS
@@ -360,32 +310,6 @@ def show_key(r):
     return (r["venue"], r["time"], r["session_id"], r["audi"])
 
 # =====================================================
-# PROGRESS PERSISTENCE (resume after exit 42)
-# =====================================================
-def load_progress():
-    if not os.path.exists(PROGRESS_FILE):
-        return set(), []
-    try:
-        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
-            p = json.load(f)
-        return set(p.get("done", [])), p.get("fetched", [])
-    except Exception:
-        return set(), []
-
-def save_progress(done_set, fetched_list):
-    tmp = PROGRESS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"done": sorted(done_set), "fetched": fetched_list},
-                  f, ensure_ascii=False)
-    os.replace(tmp, PROGRESS_FILE)
-
-def clear_progress():
-    try:
-        os.remove(PROGRESS_FILE)
-    except FileNotFoundError:
-        pass
-
-# =====================================================
 # MAIN
 # =====================================================
 if __name__ == "__main__":
@@ -398,27 +322,19 @@ if __name__ == "__main__":
     log(f"   VENUES_FILE             = {VENUES_FILE}")
     log(f"   USE_XFF                 = {USE_XFF}")
     log(f"   MAX_ATTEMPTS/VENUE      = {MAX_ATTEMPTS_PER_VENUE}")
-    log(f"   FAILURE_ROTATE_THRESHOLD= {FAILURE_ROTATE_THRESHOLD} (attempt streak)")
-    log(f"   DOOM_VENUE_THRESHOLD    = {DOOM_VENUE_THRESHOLD}")
+    log(f"   FAILURE_ROTATE_THRESHOLD= {FAILURE_ROTATE_THRESHOLD}")
 
     with open(VENUES_FILE, "r", encoding="utf-8") as f:
         venues = json.load(f)
 
-    done_venues, fetched = load_progress()
-    if done_venues:
-        log(f"♻️ RESUMING from progress: {len(done_venues)} venues already done")
+    fetched       = []
+    failed        = []
+    failure_count = 0
 
-    failed           = []
-    venue_fail_count = 0
-    doom_venues_hit  = set()
+    for i, vcode in enumerate(venues, 1):
+        log(f"[{i}/{len(venues)}] {vcode}")
 
-    todo = [v for v in venues if v not in done_venues]
-
-    for idx, vcode in enumerate(todo, 1):
-        total_i = len(done_venues) + idx
-        log(f"[{total_i}/{len(venues)}] {vcode}")
-
-        delay = min(BASE_DELAY + venue_fail_count * 0.2, MAX_DELAY)
+        delay = min(BASE_DELAY + failure_count * 0.2, MAX_DELAY)
         time.sleep(random.uniform(delay, delay + 0.3))
 
         try:
@@ -432,40 +348,24 @@ if __name__ == "__main__":
                     r["source"]   = "BMS"
                     r["date"]     = DATE_CODE
                     fetched.append(r)
+            failure_count = 0
 
-            venue_fail_count = 0
-            done_venues.add(vcode)
-            save_progress(done_venues, fetched)
+        except ShardAbort as e:
+            log(f"💀 SHARD ABORT: {e}")
+            log(f"💀 Shard {SHARD_ID} is doomed — exiting with code 42 "
+                f"so the workflow can restart this shard from scratch.")
+            sys.exit(42)
 
-        except _VenueExhausted as e:
+        except Exception as e:
             failed.append(vcode)
-            venue_fail_count += 1
-
-            if e.doom:
-                doom_venues_hit.add(vcode)
-                log(f"⛔ {vcode} doom on this identity "
-                    f"({len(doom_venues_hit)}/{DOOM_VENUE_THRESHOLD})")
-
-                if len(doom_venues_hit) >= DOOM_VENUE_THRESHOLD:
-                    log(f"💀 SHARD ABORT: {len(doom_venues_hit)} venues "
-                        f"confirmed-blocked — {e}")
-                    log(f"💀 Shard {SHARD_ID} is doomed — exiting with code 42 "
-                        f"so the workflow can restart this shard from scratch.")
-                    sys.exit(42)
-            else:
-                log(f"❌ {vcode} exhausted retries (non-doom) | {e.err}")
-
-            # FIX: after a venue is fully done, apply any pending rotation
-            # (it will fire if the attempt-streak is still at threshold —
-            # e.g. the last attempt also failed and no success reset it).
-            _apply_pending_rotation_if_any()
-
-            if venue_fail_count >= FAILURE_THRESHOLD:
-                log(f"⛔ {venue_fail_count} consecutive venue failures – "
+            failure_count += 1
+            if failure_count >= FAILURE_THRESHOLD:
+                log(f"⛔ {failure_count} consecutive venue failures – "
                     f"cooling down {COOLDOWN_SECONDS}s")
                 time.sleep(COOLDOWN_SECONDS)
                 rotate_identity("after cooldown")
-                venue_fail_count = 0
+                failure_count = 0
+            log(f"❌ {vcode} failed | {type(e).__name__} | {str(e)[:100]}")
 
     if failed:
         log(f"⚠️ FINAL FAILED VENUES: {len(failed)}")
@@ -563,7 +463,5 @@ if __name__ == "__main__":
         json.dump(detailed, f, indent=2, ensure_ascii=False)
     with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
         json.dump(final_summary, f, indent=2, ensure_ascii=False)
-
-    clear_progress()
 
     log(f"✅ DONE | Shows={len(detailed)} | Movies={len(final_summary)}")
