@@ -35,7 +35,7 @@ jobs:
           script: |
             const runs = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner, repo: context.repo.repo,
-              workflow_id: "customadv2.yml", status: "in_progress", per_page: 100
+              workflow_id: "customadv.yml", status: "in_progress", per_page: 100
             });
             const otherRuns = runs.data.workflow_runs.filter(r => r.id !== context.runId);
             core.setOutput("should_run", otherRuns.length > 0 ? "false" : "true");
@@ -96,26 +96,28 @@ jobs:
           echo "log_root=$LOG_ROOT"           >> "$GITHUB_OUTPUT"
 
 # =====================================================
-# 1️⃣ SHARDS 1–9 (advance mode, fresh write)
+# 1️⃣ SHARDS 1–9 — independent, self-respawning, no cross-wait
 # =====================================================
   shards:
     name: Shard ${{ matrix.shard }}
     needs: precheck
     if: needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         shard: [1,2,3,4,5,6,7,8,9]
 
     steps:
-      - name: 🧾 Checkout public code repo
+      - &co_public
+        name: 🧾 Checkout public code repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: 🧾 Checkout private assetz repo (into output/)
+      - &co_private
+        name: 🧾 Checkout private assetz repo (into output/)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
@@ -123,12 +125,14 @@ jobs:
           path:       output
           fetch-depth: 0
 
-      - name: 🐍 Setup Python
+      - &setup_py
+        name: 🐍 Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: 🔓 Decrypt Python files
+      - &decrypt
+        name: 🔓 Decrypt Python files
         env:
           CODE_ENCRYPTION_PASSWORD: ${{ secrets.CODE_ENCRYPTION_PASSWORD }}
         run: |
@@ -181,25 +185,54 @@ jobs:
           print(f"✅ Decrypted {count} Python file(s)")
           PYEOF
 
-      - name: 📦 Install deps (shards 1–8)
+      - &deps_shard
+        name: 📦 Install deps (shards 1–8)
         if: matrix.shard != 9
         run: pip install curl_cffi
 
-      - name: 📦 Install deps (shard 9)
+      - &deps_shard9
+        name: 📦 Install deps (shard 9)
         if: matrix.shard == 9
         run: pip install pytz
 
-      - name: 🚀 Run shard 1–8 (daily.py) — custom advance
+      # One process per shard. daily.py owns bounded transient retries AND
+      # self-respawns on 403/blocked doom up to MAX_RESPAWN_ATTEMPTS (default 15).
+      # MODE=advance FRESH-WRITE only fires on success, so a partial attempt
+      # never clobbers good data (ShardAbort exits early, before the write).
+      # Exits 42 only after all respawn attempts are exhausted.
+      - &run_shard
+        name: 🚀 Run daily.py (custom advance, self-respawning)
         if: matrix.shard != 9
         env:
-          SHARD_ID:       ${{ matrix.shard }}
-          MODE:           advance
-          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES: ${{ env.CUTOFF_MINUTES }}
-        run: python daily.py
+          SHARD_ID:              ${{ matrix.shard }}
+          MODE:                  advance
+          DATE_CODE:             ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:              ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:        ${{ env.CUTOFF_MINUTES }}
+          MAX_RESPAWN_ATTEMPTS:  "15"
+          RESPAWN_PAUSE_SECONDS: "10"
+        run: |
+          pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
+          set +e
+          echo "═══════════════════════════════════════════════════════════"
+          echo "🚀 CUSTOM-ADVANCE SHARD ${SHARD_ID} — STARTING (self-respawn up to ${MAX_RESPAWN_ATTEMPTS})"
+          echo "═══════════════════════════════════════════════════════════"
+          python daily.py
+          RC=$?
+          if [ "$RC" -eq 0 ]; then
+            echo "✅ CUSTOM-ADVANCE SHARD ${SHARD_ID} SUCCEEDED"
+            exit 0
+          elif [ "$RC" -eq 42 ]; then
+            echo "::warning title=Custom-adv shard ${SHARD_ID} doom::403/BLOCKED after all ${MAX_RESPAWN_ATTEMPTS} internal respawns"
+            echo "💀 CUSTOM-ADVANCE SHARD ${SHARD_ID} — 403/BLOCKED doom after all ${MAX_RESPAWN_ATTEMPTS} internal respawns"
+            exit 42
+          else
+            echo "❌ CUSTOM-ADVANCE SHARD ${SHARD_ID} — non-doom failure (exit=${RC})"
+            exit "$RC"
+          fi
 
-      - name: 🚀 Run shard 9 (daily9.py) — custom advance
+      - &run_shard9
+        name: 🚀 Run shard 9 (daily9.py) — custom advance
         if: matrix.shard == 9
         env:
           MODE:                    advance
@@ -209,7 +242,8 @@ jobs:
           CUTOFF_MINUTES_DISTRICT: ${{ env.CUTOFF_MINUTES }}
         run: python daily9.py
 
-      - name: 💾 Commit & push custom-advance data
+      - &push
+        name: 💾 Commit & push custom-advance data
         working-directory: output
         run: |
           git config user.name  "github-actions"
