@@ -6,6 +6,8 @@ import threading
 import signal
 import functools
 import sys
+import uuid
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cffi_requests
 
@@ -25,18 +27,14 @@ if MODE not in ("daily", "advance"):
 
 CUTOFF_MINUTES = int(os.environ.get("CUTOFF_MINUTES", "210"))
 
-API_TIMEOUT             = 15
-HARD_TIMEOUT            = 20
-MAX_ATTEMPTS_PER_VENUE  = 5      # initial + 4 retries per venue
-IDENTITY_ROTATE_EVERY   = 600    # safety net only
-FAILURE_THRESHOLD       = 5      # consecutive venue failures -> cooldown
-FAILURE_ROTATE_THRESHOLD = 3     # total attempt failures -> rotate identity
-COOLDOWN_SECONDS        = 50
-BASE_DELAY              = 1.0
-MAX_DELAY               = 2.0
-RETRY_BACKOFF_MAX       = 4.0
-ROTATE_PAUSE_MIN        = 1.5
-ROTATE_PAUSE_MAX        = 3.0
+API_TIMEOUT = 15
+HARD_TIMEOUT = 20
+MAX_ATTEMPTS_PER_VENUE = 4       # initial request + 3 retries
+CONSECUTIVE_VENUE_FAILURE_LIMIT = 3
+COOLDOWN_SECONDS = 50
+BASE_DELAY = 1.0
+MAX_DELAY = 2.0
+RETRY_BACKOFF_MAX = 8.0
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -56,6 +54,8 @@ SUMMARY_FILE  = f"{BASE_DIR}/movie_summary{SHARD_ID}.json"
 LOG_FILE      = f"{LOG_DIR}/bms{SHARD_ID}.log"
 
 VENUES_FILE   = f"venues{SHARD_ID}.json"
+IDENTITY_DIR = os.path.join(BASE_DIR, "identity_registry", f"shard-{SHARD_ID}")
+IDENTITIES_FILE = os.path.join(IDENTITY_DIR, "identities.json")
 
 # =====================================================
 # HEADER OPTIONS
@@ -112,77 +112,102 @@ def hard_timeout(seconds):
     return deco
 
 # =====================================================
-# IDENTITY
+# SESSION / IDENTITY AUDIT REGISTRY
+# A registry entry is an audit label for this process-local HTTP session.
+# Cookies and other session secrets are deliberately never persisted.
+# No synthetic client IPs or identity switching are used.
 # =====================================================
-thread_local    = threading.local()
-request_counter = 0
-
-RESERVED_IP_BLOCKS = [
-    (0,   0),   (10,  10),  (100, 64),
-    (127, 127), (169, 169), (172, 16),
-    (172, 31),  (192, 0),   (192, 168),
-    (198, 18),  (224, 255),
-]
-
-def random_public_ip():
-    while True:
-        a = random.randint(1, 223)
-        if any(lo <= a <= hi for lo, hi in RESERVED_IP_BLOCKS):
-            continue
-        return (
-            f"{a}.{random.randint(0, 255)}"
-            f".{random.randint(0, 255)}.{random.randint(1, 254)}"
-        )
+thread_local = threading.local()
+_registry_lock = threading.Lock()
 
 class Identity:
     def __init__(self):
         self.session = cffi_requests.Session(impersonate="safari")
-        self.ip      = random_public_ip()
+        self.identity_id = f"S{SHARD_ID}-{uuid.uuid4().hex[:10]}"
+        self.created_at = datetime.now(IST).isoformat(timespec="seconds")
+        self.total_requests = 0
+        self.total_successes = 0
+        self.total_failures = 0
+        self.venues_seen = set()
+        self.successful_venues = set()
+        self.failed_venues = set()
+        self.last_used = None
+        self.last_status = "created"
+        self.last_error = None
+        self.last_venue = None
+        self._persist()
+        log(f"Session started | identity_id={self.identity_id} | shard={SHARD_ID}")
 
     def headers(self):
-        h = dict(EXTRA_HEADERS)
-        if USE_XFF:
-            h["X-Forwarded-For"] = self.ip
-        if USE_X_REAL_IP:
-            h["X-Real-IP"] = self.ip
-        return h or None
+        return dict(EXTRA_HEADERS)
+
+    def record(self, venue_code, status, error=None, success=False):
+        self.total_requests += 1
+        self.last_used = datetime.now(IST).isoformat(timespec="seconds")
+        self.last_status = str(status)
+        self.last_error = str(error)[:240] if error else None
+        self.last_venue = str(venue_code)
+        self.venues_seen.add(str(venue_code))
+        if success:
+            self.total_successes += 1
+            self.successful_venues.add(str(venue_code))
+        else:
+            self.total_failures += 1
+            self.failed_venues.add(str(venue_code))
+        self._persist()
+
+    def _persist(self):
+        with _registry_lock:
+            os.makedirs(IDENTITY_DIR, exist_ok=True)
+            try:
+                with open(IDENTITIES_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or not isinstance(data.get("identities"), list):
+                    data = {"identities": []}
+            except (FileNotFoundError, json.JSONDecodeError):
+                data = {"identities": []}
+
+            success_rate = round(self.total_successes / self.total_requests * 100, 2) if self.total_requests else 0.0
+            record = {
+                "identity_id": self.identity_id,
+                "found_by_shard": SHARD_ID,
+                "created_at": self.created_at,
+                "last_used": self.last_used,
+                "last_venue": self.last_venue,
+                "venues_used": len(self.venues_seen),
+                "successful_venues": len(self.successful_venues),
+                "failed_venues": len(self.failed_venues),
+                "total_requests": self.total_requests,
+                "total_successes": self.total_successes,
+                "total_failures": self.total_failures,
+                "success_rate": success_rate,
+                "last_status": self.last_status,
+                "last_error": self.last_error,
+                "session_scope": "process-local; session secrets not persisted"
+            }
+            rows = data["identities"]
+            for i, old in enumerate(rows):
+                if old.get("identity_id") == self.identity_id:
+                    rows[i] = record
+                    break
+            else:
+                rows.append(record)
+
+            tmp = IDENTITIES_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, IDENTITIES_FILE)
 
 
 def get_identity():
-    global request_counter
     if not hasattr(thread_local, "identity"):
         thread_local.identity = Identity()
-        log(f"🧠 New identity (client_ip={thread_local.identity.ip})")
-    request_counter += 1
-    if request_counter % IDENTITY_ROTATE_EVERY == 0:
-        rotate_identity(f"periodic every {IDENTITY_ROTATE_EVERY}")
     return thread_local.identity
 
-
-def rotate_identity(reason=""):
-    if hasattr(thread_local, "identity"):
-        del thread_local.identity
-    log(f"🔄 Identity rotated ({reason})")
-
-
 # =====================================================
-# FAILURE COUNTER -> ROTATE
-#   Counts every attempt-level failure (initial + retries),
-#   across all venues. At threshold, rotate identity.
-# =====================================================
-_failure_count = 0
-
-def _note_failure():
-    global _failure_count
-    _failure_count += 1
-    if _failure_count >= FAILURE_ROTATE_THRESHOLD:
-        log(f"🔁 {_failure_count} failures accumulated – rotating identity")
-        rotate_identity("failure threshold")
-        _failure_count = 0
-        time.sleep(random.uniform(ROTATE_PAUSE_MIN, ROTATE_PAUSE_MAX))
-
-# =====================================================
-# FETCH API
+# FETCH API + SERIAL RETRY CONTROL
+# Retries for transient failures stay on the same session and finish before
+# the next venue begins. Access-denied / rate-limit responses are not bypassed.
 # =====================================================
 @hard_timeout(HARD_TIMEOUT)
 def fetch_api_raw(venue_code):
@@ -191,50 +216,88 @@ def fetch_api_raw(venue_code):
         "https://in.bookmyshow.com/api/v2/mobile/showtimes/byvenue"
         f"?venueCode={venue_code}&dateCode={DATE_CODE}"
     )
-    kwargs = dict(timeout=API_TIMEOUT, impersonate="safari")
-    headers = ident.headers()
-    if headers:
-        kwargs["headers"] = headers
-
     try:
-        r = ident.session.get(url, **kwargs)
+        r = ident.session.get(
+            url, timeout=API_TIMEOUT, impersonate="safari",
+            headers=ident.headers()
+        )
     except Exception as e:
+        ident.record(venue_code, "network_error", f"{type(e).__name__}: {e}")
         raise RuntimeError(f"Request error: {type(e).__name__}") from e
 
+    if r.status_code == 403:
+        ident.record(venue_code, 403, "Access denied")
+        raise ShardAbort(f"HTTP 403 for venue {venue_code}; stopping rather than switching identities")
+    if r.status_code == 429:
+        retry_after = r.headers.get("Retry-After")
+        ident.record(venue_code, 429, f"Rate limited; Retry-After={retry_after}")
+        raise RateLimitError(retry_after)
+    if r.status_code >= 500:
+        ident.record(venue_code, r.status_code, "Server error")
+        raise TransientFetchError(f"HTTP {r.status_code}")
     if r.status_code != 200:
+        ident.record(venue_code, r.status_code, f"HTTP {r.status_code}")
         raise RuntimeError(f"HTTP {r.status_code}")
 
     text = r.text.strip()
     if not text.startswith("{"):
-        snippet = text[:200].replace("\n", " ")
-        raise RuntimeError(f"Blocked / HTML (snippet: {snippet})")
-    return r.json()
+        ident.record(venue_code, "unexpected_content", "Response was not JSON")
+        raise RuntimeError("Unexpected non-JSON response")
+    try:
+        payload = r.json()
+    except Exception as e:
+        ident.record(venue_code, "invalid_json", str(e))
+        raise TransientFetchError("Invalid JSON response") from e
+
+    ident.record(venue_code, 200, success=True)
+    return payload
 
 
-def is_doom_error(err):
-    """Return True if the error is a confirmed block (403 or HTML wipe)."""
-    s = str(err).lower()
-    return "403" in s or "blocked" in s
+class TransientFetchError(RuntimeError):
+    pass
+
+
+class RateLimitError(RuntimeError):
+    def __init__(self, retry_after=None):
+        self.retry_after = retry_after
+        super().__init__("HTTP 429 rate limited")
+
+
+def retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            dt = parsedate_to_datetime(value)
+            return max(0.0, (dt - datetime.now(dt.tzinfo or IST)).total_seconds())
+        except Exception:
+            return None
 
 
 def fetch_with_retry(venue_code):
+    last_error = None
     for attempt in range(1, MAX_ATTEMPTS_PER_VENUE + 1):
         try:
             return fetch_api_raw(venue_code)
+        except ShardAbort:
+            raise
+        except RateLimitError as e:
+            wait = retry_after_seconds(e.retry_after)
+            if wait is None:
+                wait = 60.0
+            log(f"⏸️ Rate limited for {venue_code}; respecting server wait of {wait:.1f}s")
+            time.sleep(wait)
+            raise
         except Exception as e:
-            _note_failure()
+            last_error = e
             if attempt >= MAX_ATTEMPTS_PER_VENUE:
-                # 💀 5/5 retries exhausted — check if it's a confirmed block
-                if is_doom_error(e):
-                    raise ShardAbort(
-                        f"{venue_code}: {MAX_ATTEMPTS_PER_VENUE}/{MAX_ATTEMPTS_PER_VENUE} "
-                        f"retries exhausted with doom signal — {e}"
-                    ) from e
                 raise
-            delay = min((2 ** attempt) + random.uniform(0, 1), RETRY_BACKOFF_MAX)
-            log(f"🔄 Retry {attempt}/{MAX_ATTEMPTS_PER_VENUE} for "
-                f"{venue_code} in {delay:.1f}s")
+            delay = min((2 ** (attempt - 1)) + random.uniform(0, 0.5), RETRY_BACKOFF_MAX)
+            log(f"Retry {attempt}/{MAX_ATTEMPTS_PER_VENUE - 1} for {venue_code} in {delay:.1f}s")
             time.sleep(delay)
+    raise last_error or RuntimeError("Fetch failed")
 
 # =====================================================
 # TIME HELPERS
@@ -320,9 +383,9 @@ if __name__ == "__main__":
     log(f"   BASE_DIR                = {BASE_DIR}")
     log(f"   CUTOFF_MINUTES          = {CUTOFF_MINUTES}")
     log(f"   VENUES_FILE             = {VENUES_FILE}")
-    log(f"   USE_XFF                 = {USE_XFF}")
     log(f"   MAX_ATTEMPTS/VENUE      = {MAX_ATTEMPTS_PER_VENUE}")
-    log(f"   FAILURE_ROTATE_THRESHOLD= {FAILURE_ROTATE_THRESHOLD}")
+    log(f"   IDENTITY_REGISTRY       = {IDENTITIES_FILE}")
+    log(f"   CONSECUTIVE_FAILURES    = {CONSECUTIVE_VENUE_FAILURE_LIMIT}")
 
     with open(VENUES_FILE, "r", encoding="utf-8") as f:
         venues = json.load(f)
@@ -359,13 +422,11 @@ if __name__ == "__main__":
         except Exception as e:
             failed.append(vcode)
             failure_count += 1
-            if failure_count >= FAILURE_THRESHOLD:
-                log(f"⛔ {failure_count} consecutive venue failures – "
-                    f"cooling down {COOLDOWN_SECONDS}s")
+            log(f"❌ {vcode} failed | {type(e).__name__} | {str(e)[:160]}")
+            if failure_count >= CONSECUTIVE_VENUE_FAILURE_LIMIT:
+                log(f"⛔ {failure_count} consecutive venue failures; pausing {COOLDOWN_SECONDS}s")
                 time.sleep(COOLDOWN_SECONDS)
-                rotate_identity("after cooldown")
                 failure_count = 0
-            log(f"❌ {vcode} failed | {type(e).__name__} | {str(e)[:100]}")
 
     if failed:
         log(f"⚠️ FINAL FAILED VENUES: {len(failed)}")
@@ -465,3 +526,4 @@ if __name__ == "__main__":
         json.dump(final_summary, f, indent=2, ensure_ascii=False)
 
     log(f"✅ DONE | Shows={len(detailed)} | Movies={len(final_summary)}")
+        
