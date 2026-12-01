@@ -166,14 +166,14 @@ jobs:
         run: pip install pytz
 
       # ─────────────────────────────────────────────────
-      # 🚀 12 in-job attempts per shard.
-      #    = 3 in-process retries + 3 respawns × 3 attempts
-      #    Sleep between attempts: 10s, 20s, 20s, 20s, ...
+      # 🚀 5 in-job attempts per shard.
+      #    Sleep between attempts: 10s, 20s, 20s, 20s
       #    Doom (exit 42) → sleep + next attempt (immediate).
       #    Non-doom exit → bail immediately.
+      #    If all 5 fail → 1 self-respawn via shards-retry job.
       # ─────────────────────────────────────────────────
       - &run_shard
-        name: 🚀 Run daily.py with self-respawn (max 12 attempts)
+        name: 🚀 Run daily.py with self-respawn (max 5 attempts)
         if: matrix.shard != 9
         env:
           SHARD_ID:           ${{ matrix.shard }}
@@ -181,10 +181,10 @@ jobs:
           DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
           BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
           CUTOFF_MINUTES:     ${{ needs.precheck.outputs.cutoff_minutes }}
-          MAX_SHARD_RESTARTS: "15"
+          MAX_SHARD_RESTARTS: "5"
         run: |
           set +e
-          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
+          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-5}"
           for attempt in $(seq 1 "$MAX_RESTARTS"); do
             echo "═══════════════════════════════════════════════════════════"
             echo "🚀 SHARD ${SHARD_ID} — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
@@ -248,11 +248,36 @@ jobs:
           git push --force-with-lease origin main || true
 
 # =====================================================
-# 2️⃣ COMBINE — unchanged except `needs` back to shards
+# 1️⃣b SHARDS-RETRY — single self-respawn of all shards
+# =====================================================
+  shards-retry:
+    name: Shard Retry ${{ matrix.shard }} (respawn)
+    needs: [precheck, shards]
+    if: always() && needs.precheck.outputs.should_run == 'true' && needs.shards.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1,2,3,4,5,6,7,8,9]
+
+    steps:
+      - *co_public
+      - *co_private
+      - *setup_py
+      - *decrypt
+      - *deps_shard
+      - *deps_shard9
+      - *run_shard
+      - *run_shard9
+      - *push
+
+# =====================================================
+# 2️⃣ COMBINE — waits on shards + respawn
 # =====================================================
   combine:
     name: Combine all shards (Safe)
-    needs: [precheck, shards]
+    needs: [precheck, shards, shards-retry]
     if: always() && needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
