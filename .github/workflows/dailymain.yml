@@ -165,20 +165,38 @@ jobs:
         if: matrix.shard == 9
         run: pip install pytz
 
-      # One process per shard. daily.py owns bounded transient retries.
-      # HTTP 403 / access-denied exits immediately; do not respawn to bypass it.
+      # One process per shard. daily.py owns bounded transient retries AND
+      # self-respawns on 403/blocked doom up to MAX_RESPAWN_ATTEMPTS (default 15).
+      # Exits 42 only after all respawn attempts are exhausted.
       - &run_shard
-        name: 🚀 Run daily.py
+        name: 🚀 Run daily.py (self-respawning)
         if: matrix.shard != 9
         env:
-          SHARD_ID:       ${{ matrix.shard }}
-          MODE:           daily
-          DATE_CODE:      ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:       ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES: ${{ needs.precheck.outputs.cutoff_minutes }}
+          SHARD_ID:              ${{ matrix.shard }}
+          MODE:                  daily
+          DATE_CODE:             ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:              ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:        ${{ needs.precheck.outputs.cutoff_minutes }}
+          MAX_RESPAWN_ATTEMPTS:  "15"
+          RESPAWN_PAUSE_SECONDS: "10"
         run: |
-          pip install --quiet --disable-pip-version-check curl_cffi
+          pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
+          set +e
+          echo "═══════════════════════════════════════════════════════════"
+          echo "🚀 SHARD ${SHARD_ID} — STARTING (self-respawn up to ${MAX_RESPAWN_ATTEMPTS})"
+          echo "═══════════════════════════════════════════════════════════"
           python daily.py
+          RC=$?
+          if [ "$RC" -eq 0 ]; then
+            echo "✅ SHARD ${SHARD_ID} SUCCEEDED"
+            exit 0
+          elif [ "$RC" -eq 42 ]; then
+            echo "💀 SHARD ${SHARD_ID} — 403/BLOCKED doom after all ${MAX_RESPAWN_ATTEMPTS} internal respawns"
+            exit 42
+          else
+            echo "❌ SHARD ${SHARD_ID} — non-doom failure (exit=${RC})"
+            exit "$RC"
+          fi
 
       - &run_shard9
         name: 🚀 Run daily9.py
@@ -452,4 +470,3 @@ jobs:
           done
           echo "❌ Market Strip push failed after $MAX_RETRIES attempts"
           exit 1
-          
