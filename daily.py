@@ -38,6 +38,10 @@ RETRY_BACKOFF_MAX       = 3.0
 ROTATE_PAUSE_MIN        = 2.5
 ROTATE_PAUSE_MAX        = 3.5
 
+# ---- Self‑respawn config ----
+MAX_RESPAWN_ATTEMPTS    = int(os.environ.get("MAX_RESPAWN_ATTEMPTS", "15"))
+RESPAWN_PAUSE_SECONDS   = int(os.environ.get("RESPAWN_PAUSE_SECONDS", "10"))
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 DATE_CODE = os.environ.get("DATE_CODE") or datetime.now(IST).strftime("%Y%m%d")
@@ -168,6 +172,14 @@ def rotate_identity(reason=""):
     if hasattr(thread_local, "identity"):
         del thread_local.identity
     log(f"🔄 Identity rotated ({reason})")
+
+
+def reset_identity_state():
+    """Full reset used between self‑respawn attempts."""
+    global request_counter
+    request_counter = 0
+    if hasattr(thread_local, "identity"):
+        del thread_local.identity
 
 # =====================================================
 # FETCH API
@@ -323,9 +335,9 @@ def show_key(r):
     return (r["venue"], r["time"], r["session_id"], r["audi"])
 
 # =====================================================
-# MAIN
+# ONE FULL SHARD ATTEMPT
 # =====================================================
-if __name__ == "__main__":
+def run_shard_attempt():
     log("🚀 BMS DAILY TRACKER STARTED (curl_cffi + Safari impersonation)")
     log(f"   SHARD_ID                = {SHARD_ID}")
     log(f"   MODE                    = {MODE}")
@@ -365,9 +377,7 @@ if __name__ == "__main__":
 
         except ShardAbort as e:
             log(f"💀 SHARD ABORT: {e}")
-            log(f"💀 Shard {SHARD_ID} is doomed — exiting with code 42 "
-                f"so the workflow can restart this shard from scratch.")
-            sys.exit(42)
+            raise   # bubble up to respawn loop
 
         except Exception as e:
             failed.append(vcode)
@@ -478,3 +488,30 @@ if __name__ == "__main__":
         json.dump(final_summary, f, indent=2, ensure_ascii=False)
 
     log(f"✅ DONE | Shows={len(detailed)} | Movies={len(final_summary)}")
+
+
+# =====================================================
+# MAIN + SELF‑RESPAWN LOOP
+# =====================================================
+if __name__ == "__main__":
+    for attempt in range(1, MAX_RESPAWN_ATTEMPTS + 1):
+        print("═══════════════════════════════════════════════════════════", flush=True)
+        print(f"🚀 SHARD {SHARD_ID} — ATTEMPT {attempt} / {MAX_RESPAWN_ATTEMPTS}", flush=True)
+        print("═══════════════════════════════════════════════════════════", flush=True)
+
+        try:
+            run_shard_attempt()
+            break   # success → exit loop
+
+        except ShardAbort as e:
+            log(f"💀 SHARD {SHARD_ID} — 403/BLOCKED doom on attempt {attempt}")
+
+            if attempt >= MAX_RESPAWN_ATTEMPTS:
+                log(f"💀 SHARD {SHARD_ID} — max respawn attempts "
+                    f"({MAX_RESPAWN_ATTEMPTS}) exhausted — giving up.")
+                sys.exit(42)
+
+            log(f"⏸️  Immediate respawn in {RESPAWN_PAUSE_SECONDS}s "
+                f"(attempt {attempt + 1})")
+            reset_identity_state()
+            time.sleep(RESPAWN_PAUSE_SECONDS)
