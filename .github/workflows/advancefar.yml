@@ -80,7 +80,7 @@ jobs:
     needs: precheck
     if: needs.precheck.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -166,54 +166,41 @@ jobs:
         name: 📦 Install deps (curl_cffi)
         run: pip install curl_cffi
 
-      # ─────────────────────────────────────────────────
-      # 🚀 12 in-job attempts per shard (advance-far mode).
-      #    Sleep: 10s, 20s, 20s, 20s, ...
-      #    Doom (exit 42) → sleep + next attempt.
-      #    Non-doom exit → bail immediately.
-      #    MODE=advance FRESH-WRITE only fires on success,
-      #    so a partial attempt never clobbers good data.
-      # ─────────────────────────────────────────────────
+      # One process per shard. daily.py owns bounded transient retries AND
+      # self-respawns on 403/blocked doom up to MAX_RESPAWN_ATTEMPTS (default 15).
+      # MODE=advance FRESH-WRITE only fires on success, so a partial attempt
+      # never clobbers good data (ShardAbort exits early, before the write).
+      # Exits 42 only after all respawn attempts are exhausted.
       - &run_shard
-        name: 🚀 Run shard (advance-far) — max 12 attempts
+        name: 🚀 Run shard (advance-far, self-respawning)
         env:
-          SHARD_ID:           ${{ matrix.shard }}
-          MODE:               advance
-          DATE_CODE:          ${{ needs.precheck.outputs.date_code }}
-          BASE_DIR:           ${{ needs.precheck.outputs.base_dir }}
-          CUTOFF_MINUTES:     "99999"
-          MAX_SHARD_RESTARTS: "12"
+          SHARD_ID:              ${{ matrix.shard }}
+          MODE:                  advance
+          DATE_CODE:             ${{ needs.precheck.outputs.date_code }}
+          BASE_DIR:              ${{ needs.precheck.outputs.base_dir }}
+          CUTOFF_MINUTES:        "99999"
+          DAYS_AHEAD:            ${{ needs.precheck.outputs.days_ahead }}
+          MAX_RESPAWN_ATTEMPTS:  "15"
+          RESPAWN_PAUSE_SECONDS: "10"
         run: |
+          pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
           set +e
-          MAX_RESTARTS="${MAX_SHARD_RESTARTS:-12}"
-          for attempt in $(seq 1 "$MAX_RESTARTS"); do
-            echo "═══════════════════════════════════════════════════════════"
-            echo "🚀 ADVANCE-FAR SHARD ${SHARD_ID} (+${DAYS_AHEAD:-?}d) — ATTEMPT ${attempt} / ${MAX_RESTARTS}"
-            echo "═══════════════════════════════════════════════════════════"
-            pip install --quiet --disable-pip-version-check --force-reinstall curl_cffi
-            python daily.py
-            RC=$?
-
-            if [ "$RC" -eq 0 ]; then
-              echo "✅ ADVANCE-FAR SHARD ${SHARD_ID} SUCCEEDED on attempt ${attempt}"
-              exit 0
-            fi
-
-            if [ "$RC" -eq 42 ]; then
-              echo "::warning title=Shard ${SHARD_ID} doom::403/BLOCKED on attempt ${attempt}/${MAX_RESTARTS}"
-              if [ "$attempt" -lt "$MAX_RESTARTS" ]; then
-                SLEEP_TIME=$((attempt * 10))
-                [ "$SLEEP_TIME" -gt 20 ] && SLEEP_TIME=20
-                echo "⏸️  Immediate respawn in ${SLEEP_TIME}s (attempt $((attempt+1)))"
-                sleep "$SLEEP_TIME"
-              fi
-            else
-              echo "❌ ADVANCE-FAR SHARD ${SHARD_ID} — non-doom failure (exit=${RC}), bailing"
-              exit "$RC"
-            fi
-          done
-          echo "❌ ADVANCE-FAR SHARD ${SHARD_ID} EXHAUSTED ${MAX_RESTARTS} ATTEMPTS"
-          exit 1
+          echo "═══════════════════════════════════════════════════════════"
+          echo "🚀 ADVANCE-FAR SHARD ${SHARD_ID} (+${DAYS_AHEAD}d) — STARTING (self-respawn up to ${MAX_RESPAWN_ATTEMPTS})"
+          echo "═══════════════════════════════════════════════════════════"
+          python daily.py
+          RC=$?
+          if [ "$RC" -eq 0 ]; then
+            echo "✅ ADVANCE-FAR SHARD ${SHARD_ID} (+${DAYS_AHEAD}d) SUCCEEDED"
+            exit 0
+          elif [ "$RC" -eq 42 ]; then
+            echo "::warning title=Shard ${SHARD_ID} doom (+${DAYS_AHEAD}d)::403/BLOCKED after all ${MAX_RESPAWN_ATTEMPTS} internal respawns"
+            echo "💀 ADVANCE-FAR SHARD ${SHARD_ID} (+${DAYS_AHEAD}d) — 403/BLOCKED doom after all ${MAX_RESPAWN_ATTEMPTS} internal respawns"
+            exit 42
+          else
+            echo "❌ ADVANCE-FAR SHARD ${SHARD_ID} (+${DAYS_AHEAD}d) — non-doom failure (exit=${RC})"
+            exit "$RC"
+          fi
 
       - &push
         name: 💾 Commit & push
