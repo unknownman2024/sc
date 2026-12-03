@@ -6,6 +6,7 @@ import threading
 import signal
 import functools
 import sys
+import ipaddress
 from datetime import datetime, timedelta, timezone
 from curl_cffi import requests as cffi_requests
 
@@ -129,14 +130,19 @@ RESERVED_IP_BLOCKS = [
 ]
 
 def random_public_ip():
+    """
+    Generate a globally-routable IPv4 address.
+    Uses stdlib ipaddress.is_global() which correctly excludes
+    RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10),
+    loopback, link-local, documentation, multicast and reserved ranges.
+    """
     while True:
-        a = random.randint(1, 223)
-        if any(lo <= a <= hi for lo, hi in RESERVED_IP_BLOCKS):
-            continue
-        return (
-            f"{a}.{random.randint(0, 255)}"
-            f".{random.randint(0, 255)}.{random.randint(1, 254)}"
+        ip = ipaddress.ip_address(
+            f"{random.randint(1, 223)}.{random.randint(0, 255)}."
+            f"{random.randint(0, 255)}.{random.randint(1, 254)}"
         )
+        if ip.is_global and not ip.is_multicast:
+            return str(ip)
 
 class Identity:
     def __init__(self):
