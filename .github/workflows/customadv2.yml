@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       target_date:
-        description: "Override target date (YYYY-MM-DD). Leave empty to use DEFAULT_TARGET_DATE from env."
-        required: false
-        default: ""
+        description: "Target date (YYYY-MM-DD). Pre-filled with default — change if needed."
+        required: true
+        default: "2026-12-17"
         type: string
 
 permissions:
@@ -15,7 +15,7 @@ permissions:
 
 env:
   PRIVATE_REPO:        unknownman2024/assetz
-  DEFAULT_TARGET_DATE: "2026-12-17"      # ← fallback when workflow_dispatch input is empty
+  DEFAULT_TARGET_DATE: "2026-12-17"      # ← keep in sync with the input default above
   CUTOFF_MINUTES:      "99999"
 
 jobs:
