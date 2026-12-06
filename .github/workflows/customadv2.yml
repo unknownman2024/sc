@@ -2,15 +2,21 @@ name: BMS Custom Advance (2)
 
 on:
   workflow_dispatch:
+    inputs:
+      target_date:
+        description: "Override target date (YYYY-MM-DD). Leave empty to use DEFAULT_TARGET_DATE from env."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
   actions: read
 
 env:
-  PRIVATE_REPO:  unknownman2024/assetz
-  TARGET_DATE:   "2026-12-17"      # ← change this and push
-  CUTOFF_MINUTES: "99999"
+  PRIVATE_REPO:        unknownman2024/assetz
+  DEFAULT_TARGET_DATE: "2026-12-17"      # ← fallback when workflow_dispatch input is empty
+  CUTOFF_MINUTES:      "99999"
 
 jobs:
 
@@ -43,14 +49,14 @@ jobs:
       - name: Validate & compute paths
         id: set
         env:
-          TARGET_DATE:    ${{ env.TARGET_DATE }}
+          TARGET_DATE:    ${{ inputs.target_date || env.DEFAULT_TARGET_DATE }}
           CUTOFF_MINUTES: ${{ env.CUTOFF_MINUTES }}
         run: |
           set -euo pipefail
 
           RAW="${TARGET_DATE:-}"
           if [ -z "$RAW" ]; then
-            echo "❌ TARGET_DATE is empty in workflow env"
+            echo "❌ TARGET_DATE is empty (no workflow_dispatch input, DEFAULT_TARGET_DATE unset)"
             exit 1
           fi
 
