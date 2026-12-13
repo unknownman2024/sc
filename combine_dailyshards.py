@@ -67,6 +67,10 @@ def normalize_row(r):
     r["sold"] = int(r.get("sold") or 0)
     r["gross"] = float(r.get("gross") or 0.0)
 
+    # ⚠ Gross cannot be negative if tickets sold is 0
+    if r["sold"] == 0 and r["gross"] < 0:
+        r["gross"] = 0.0
+
     occ = r.get("occupancy", "")
     if isinstance(occ, (int, float)):
         r["occupancy"] = f"{round(float(occ), 2)}%"
